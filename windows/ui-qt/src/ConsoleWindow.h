@@ -38,6 +38,7 @@ public:
     void navigateTo(ConsolePage page, int subTab = -1, const QString& diagNode = QString());
     ConsolePage currentPage() const { return currentPage_; }
     void presentWindow();
+    QString diagnosticSummary() const;
 
 signals:
     void hotkeyRecordingChanged(bool active);
@@ -60,6 +61,7 @@ private:
     void handleRpcMessage(const QJsonObject& msg);
     void handleMihomoMessage(const QJsonObject& msg);
     void handleNativeAction(const QJsonObject& msg);
+    void probeConsoleBackendHealth(const QString& reason);
     void applyThemePreference(const QString& theme);
     void startTrafficStream();
     void stopTrafficStream();

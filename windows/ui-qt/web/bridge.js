@@ -68,6 +68,45 @@ export function postNative(msg) {
   }
 }
 
+const appLogCooldown = new Map();
+
+export function sanitizeLogText(raw) {
+  return String(raw ?? '')
+    .replace(/([?&#]secret=)[^&#\s"'<>]+/gi, '$1[REDACTED]')
+    .replace(/\bbearer\s+\S+/gi, 'Bearer [REDACTED]');
+}
+
+export function appLog(level, source, message, detail = null, opts = {}) {
+  try {
+    const normLevel = String(level || 'INFO').toUpperCase();
+    const normSource = String(source || 'app-web');
+    const normMsg = sanitizeLogText(message);
+    const cooldownMs = typeof opts.cooldownMs === 'number' ? opts.cooldownMs : 0;
+    if (cooldownMs > 0) {
+      const key = `${normLevel}|${normSource}|${normMsg}`;
+      const now = Date.now();
+      const prev = appLogCooldown.get(key) || 0;
+      if (now - prev < cooldownMs) return;
+      appLogCooldown.set(key, now);
+      if (appLogCooldown.size > 128) {
+        for (const [k, ts] of appLogCooldown) {
+          if (now - ts > 60000) appLogCooldown.delete(k);
+        }
+      }
+    }
+    const payload = {
+      type: 'app_log',
+      level: normLevel,
+      source: normSource,
+      message: normMsg,
+    };
+    if (detail !== null && detail !== undefined) {
+      payload.detail = typeof detail === 'string' ? sanitizeLogText(detail) : detail;
+    }
+    postNative(payload);
+  } catch (_) {}
+}
+
 export function subscribe(fn) {
   listeners.add(fn);
   return () => listeners.delete(fn);
@@ -79,6 +118,7 @@ function notify(eventType, payload) {
       fn(eventType, payload);
     } catch (err) {
       console.error('Store listener error:', err);
+      appLog('ERROR', 'app-web', `store listener error (${eventType}): ${err?.message || String(err)}`, err?.stack ? String(err.stack).slice(0, 400) : null, { cooldownMs: 5000 });
     }
   }
 }
@@ -104,17 +144,39 @@ const LONG_RPC_METHODS = new Set([
   'update_settings',
 ]);
 
+const READ_ONLY_RPC_METHODS = new Set([
+  'ping',
+  'get_state',
+  'get_profile_mixin',
+  'get_effective_rules',
+  'get_diagnostic_info',
+  'list_running_ai_clients',
+  'convert_profile_mixin',
+]);
+
 export function rpc(method, params = {}, options = {}) {
   const { allowUacPrompt = true, silent = false } = options;
   const sendOnce = (p) =>
     new Promise((resolve) => {
       const id = nextId++;
-      pendingRpc.set(id, resolve);
+      const startedAt = Date.now();
+      pendingRpc.set(id, (res) => {
+        const elapsedMs = Date.now() - startedAt;
+        if (!res.ok) {
+          if (res.error_code !== 'SERVICE_INSTALL_REQUIRED') {
+            appLog('WARN', 'app-action', `rpc ${method} failed (${elapsedMs}ms)`, { error: res.error || '', code: res.error_code || '' });
+          }
+        } else if (!READ_ONLY_RPC_METHODS.has(method) || elapsedMs >= 1000) {
+          appLog('INFO', 'app-action', `rpc ${method} ok (${elapsedMs}ms)`);
+        }
+        resolve(res);
+      });
       postNative({ type: 'rpc', id, method, params: p || {} });
       const timeoutMs = LONG_RPC_METHODS.has(method) || Boolean(p && p.allow_uac) ? 120000 : 40000;
       setTimeout(() => {
         if (pendingRpc.has(id)) {
           pendingRpc.delete(id);
+          appLog('WARN', 'bridge', `RPC timeout: ${method} (${timeoutMs}ms)`);
           resolve({ ok: false, error: t('请求超时', 'Request timed out'), error_code: 'TIMEOUT' });
         }
       }, timeoutMs);
@@ -162,6 +224,7 @@ export function mihomo(method, path, body = undefined) {
     setTimeout(() => {
       if (pendingMihomo.has(id)) {
         pendingMihomo.delete(id);
+        appLog('WARN', 'bridge', `Mihomo API timeout: ${method} ${path} (10000ms)`, null, { cooldownMs: 10000 });
         resolve({ ok: false, status: 0, error: 'Timeout' });
       }
     }, 10000);
@@ -172,12 +235,19 @@ export function native(action, payload = {}, opts = {}) {
   const timeoutMs = opts && typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 15000;
   return new Promise((resolve) => {
     const id = nextId++;
-    pendingNative.set(id, resolve);
+    const logAction = action !== 'copy_text' && action !== 'read_clipboard' && action !== 'set_hotkey_recording' && action !== 'probe_console_health';
+    pendingNative.set(id, (res) => {
+      if (logAction || !res.ok) {
+        appLog(res.ok ? 'INFO' : 'WARN', 'app-action', `native ${action} ${res.ok ? 'ok' : 'failed'}`, res.ok ? null : { error: res.error || '' });
+      }
+      resolve(res);
+    });
     postNative({ type: 'native_action', id, action, ...payload });
     if (timeoutMs > 0) {
       setTimeout(() => {
         if (pendingNative.has(id)) {
           pendingNative.delete(id);
+          appLog('WARN', 'bridge', `Native action timeout: ${action} (${timeoutMs}ms)`);
           resolve({ ok: false, error: 'Timeout' });
         }
       }, timeoutMs);
@@ -189,6 +259,7 @@ export function applyTheme(theme) {
   const next = theme === 'light' ? 'light' : 'dark';
   store.theme = next;
   document.documentElement.setAttribute('data-theme', next);
+  appLog('INFO', 'app-action', `theme -> ${next}`);
   postNative({ type: 'set_theme', theme: next });
   notify('theme', next);
 }
@@ -196,6 +267,7 @@ export function applyTheme(theme) {
 export async function toggleLanguage() {
   const next = store.language === 'en_US' ? 'zh_CN' : 'en_US';
   store.language = next;
+  appLog('INFO', 'app-action', `language -> ${next}`);
   postNative({ type: 'set_language', language: next });
   rpc('update_settings', { settings: { language: next } }, { silent: true });
   notify('language', next);
@@ -345,7 +417,13 @@ export function showConfirm({ title, message, confirmText, cancelText, danger = 
 }
 
 function dispatchIncoming(raw) {
-  const msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  let msg;
+  try {
+    msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } catch (err) {
+    appLog('ERROR', 'bridge', `dispatchIncoming JSON parse error: ${err?.message || String(err)}`, null, { cooldownMs: 5000 });
+    return;
+  }
   if (!msg || typeof msg !== 'object') return;
 
   switch (msg.type) {

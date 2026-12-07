@@ -88,6 +88,7 @@ macOS 与 Windows 严格对齐以下生命周期契约：
 | `mihomo-core.log` | `<ConfigDir>/logs/` | `mihomo_core` 完整标准输出/错误日志（实时刷盘，无内存截断） |
 | `clashfx-daemon.log` | `<ConfigDir>/logs/` | 用户守护进程生命周期、健康巡检、系统代理变更、订阅重载与自愈记录 |
 | `clashfx-service-events.log` | `<ConfigDir>/logs/` | 特权服务针对当前用户配置目录的内核启停、崩溃退出码、退避重启与 AI 护盾事件镜像 |
+| `clashfx-app.log` | `<ConfigDir>/logs/` | 桌面 App 全量操作与运行日志（托盘、快捷键、页面切换、休眠唤醒、显示/DPI、30 分钟内存心跳、WebView 崩溃/导航与控制台 iframe 诊断） |
 | `clashfx-service.log` | Windows: `%ProgramData%\ClashFX\logs\`<br>macOS: `/Library/Application Support/ClashFX/logs/`（及 `/var/log/clashfx-service.log`） | 系统级特权服务完整运行日志与开机护盾恢复记录 |
 
 > `<ConfigDir>` 默认为 macOS `$HOME/.config/clashfx`、Windows `%APPDATA%\ClashFX`。

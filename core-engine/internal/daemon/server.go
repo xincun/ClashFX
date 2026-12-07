@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -204,6 +205,7 @@ func (s *Server) broadcastNow() {
 	}
 	for _, c := range subs {
 		if err := c.writeJSON(ev); err != nil {
+			s.engine.logf("WARN", "IPC broadcast state_changed write failed (closing subscriber): %v", err)
 			_ = c.conn.Close()
 		}
 	}
@@ -231,8 +233,13 @@ func (s *Server) acceptLoop() {
 func (s *Server) serveClient(cc *clientConn) {
 	defer func() {
 		s.clientsMu.Lock()
+		wasSub := cc.subscribed
 		delete(s.clients, cc)
+		remaining := len(s.clients)
 		s.clientsMu.Unlock()
+		if wasSub {
+			s.engine.logf("INFO", "IPC subscriber disconnected (active_clients=%d)", remaining)
+		}
 		_ = cc.conn.Close()
 	}()
 	var wg sync.WaitGroup
@@ -249,8 +256,11 @@ func (s *Server) serveClient(cc *clientConn) {
 			continue
 		}
 		if req.Method == "subscribe" || req.Method == "quit_daemon" || req.Method == "shutdown" {
+			started := time.Now()
 			resp := s.dispatch(cc, req)
+			s.auditRPC(req, resp, time.Since(started))
 			if err := cc.writeJSON(resp); err != nil {
+				s.engine.logf("WARN", "IPC write failed for method=%s: %v", req.Method, err)
 				return
 			}
 			continue
@@ -272,9 +282,105 @@ func (s *Server) serveClient(cc *clientConn) {
 			defer s.rpcWG.Done()
 			defer wg.Done()
 			defer func() { <-sem }()
+			started := time.Now()
 			resp := s.dispatch(cc, r)
-			_ = cc.writeJSON(resp)
+			s.auditRPC(r, resp, time.Since(started))
+			if err := cc.writeJSON(resp); err != nil {
+				s.engine.logf("WARN", "IPC write failed for RPC response (method=%s, id=%d): %v", r.Method, r.ID, err)
+			}
 		}(req)
+	}
+	if scanErr := scanner.Err(); scanErr != nil && !s.engine.isShuttingDown() {
+		s.engine.logf("WARN", "IPC client read error: %v", scanErr)
+	}
+}
+
+func isReadOnlyRPC(method string) bool {
+	switch method {
+	case "ping", "subscribe", "get_state", "get_profile_mixin", "get_effective_rules",
+		"get_diagnostic_info", "list_running_ai_clients", "convert_profile_mixin":
+		return true
+	default:
+		return false
+	}
+}
+
+func summarizeRPCParamsForAudit(method string, raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || len(m) == 0 {
+		return ""
+	}
+	if method == "update_settings" {
+		if sm, ok := m["settings"].(map[string]any); ok {
+			keys := make([]string, 0, len(sm))
+			for k := range sm {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			return "keys=[" + strings.Join(keys, ",") + "]"
+		}
+		return "settings=<redacted>"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		kl := strings.ToLower(k)
+		if kl == "url" || kl == "uri" || kl == "secret" || kl == "api_secret" || kl == "content" || kl == "yaml" || kl == "base_yaml" {
+			parts = append(parts, k+"=[REDACTED]")
+			continue
+		}
+		v := m[k]
+		switch tv := v.(type) {
+		case string:
+			if len(tv) > 64 {
+				tv = tv[:64] + "..."
+			}
+			parts = append(parts, fmt.Sprintf("%s=%q", k, tv))
+		case bool, float64:
+			parts = append(parts, fmt.Sprintf("%s=%v", k, tv))
+		case []any:
+			parts = append(parts, fmt.Sprintf("%s=len(%d)", k, len(tv)))
+		case map[string]any:
+			parts = append(parts, fmt.Sprintf("%s=map(%d)", k, len(tv)))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func (s *Server) auditRPC(req RPCRequest, resp RPCResponse, elapsed time.Duration) {
+	ms := elapsed.Milliseconds()
+	if !resp.OK {
+		if resp.ErrorCode == "SERVICE_INSTALL_REQUIRED" {
+			s.engine.logf("INFO", "rpc %s requires privileged service install (%dms)", req.Method, ms)
+			return
+		}
+		paramSummary := summarizeRPCParamsForAudit(req.Method, req.Params)
+		if paramSummary != "" {
+			s.engine.logf("WARN", "rpc %s FAILED (%dms) %s err=%s", req.Method, ms, paramSummary, resp.Error)
+		} else {
+			s.engine.logf("WARN", "rpc %s FAILED (%dms) err=%s", req.Method, ms, resp.Error)
+		}
+		return
+	}
+	if isReadOnlyRPC(req.Method) {
+		if elapsed >= time.Second {
+			s.engine.logf("WARN", "rpc %s slow read (%dms)", req.Method, ms)
+		}
+		return
+	}
+	paramSummary := summarizeRPCParamsForAudit(req.Method, req.Params)
+	if paramSummary != "" {
+		s.engine.logf("INFO", "rpc %s OK (%dms) %s", req.Method, ms, paramSummary)
+	} else {
+		s.engine.logf("INFO", "rpc %s OK (%dms)", req.Method, ms)
 	}
 }
 
@@ -343,7 +449,9 @@ func (s *Server) dispatch(cc *clientConn, req RPCRequest) RPCResponse {
 	case "subscribe":
 		s.clientsMu.Lock()
 		cc.subscribed = true
+		activeCount := len(s.clients)
 		s.clientsMu.Unlock()
+		s.engine.logf("INFO", "IPC client subscribed (active_clients=%d)", activeCount)
 		return okResp(s.engine.Snapshot())
 	case "get_state":
 		return okResp(s.engine.Snapshot())
@@ -707,6 +815,7 @@ func (s *Server) dispatch(cc *clientConn, req RPCRequest) RPCResponse {
 		var p struct {
 			ForceRestoreProxy bool `json:"force_restore_proxy"`
 			KillAIClients     bool `json:"kill_ai_clients"`
+			KillAIIfLocked    bool `json:"kill_ai_if_locked"`
 		}
 		if err := decodeRPCParams(req.Params, &p, true); err != nil {
 			return errResp(err)
@@ -714,6 +823,7 @@ func (s *Server) dispatch(cc *clientConn, req RPCRequest) RPCResponse {
 		opts := ShutdownOptions{
 			ForceRestoreProxy: p.ForceRestoreProxy,
 			KillAIClients:     p.KillAIClients,
+			KillAIIfLocked:    p.KillAIIfLocked,
 		}
 		go func() {
 			time.Sleep(80 * time.Millisecond)

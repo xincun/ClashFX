@@ -201,8 +201,14 @@ func TestEnginePersistentLogsAutoRecoveryAndSystemProxyFailClosedPolicy(t *testi
 		t.Fatalf("expected syncFromLiveCore to push state transition after restart")
 	}
 
-	// Verify complete rotating logs exist on disk for both daemon and core.
+	// Verify complete rotating logs exist on disk for both daemon and core, and app log is included in DiagnosticInfo.
 	snap := eng.Snapshot()
+	if snap.AppLogFile == "" {
+		t.Fatal("expected non-empty snap.AppLogFile")
+	}
+	if err := os.WriteFile(snap.AppLogFile, []byte("2026-12-07T16:50:00.000Z [webview] [ERROR] process failed Authorization: Bearer top-secret-app-tok\n"), 0644); err != nil {
+		t.Fatalf("seed clashfx-app.log: %v", err)
+	}
 	for label, p := range map[string]string{
 		"daemon": snap.DaemonLogFile,
 		"core":   snap.CoreLogFile,
@@ -213,8 +219,11 @@ func TestEnginePersistentLogsAutoRecoveryAndSystemProxyFailClosedPolicy(t *testi
 		}
 	}
 	diag := eng.DiagnosticInfo()
-	if !strings.Contains(diag, "Core Log:") || !strings.Contains(diag, "Daemon Log:") || !strings.Contains(diag, "simulated mihomo crash after startup") {
+	if !strings.Contains(diag, "Core Log:") || !strings.Contains(diag, "Daemon Log:") || !strings.Contains(diag, "App Log:") || !strings.Contains(diag, "simulated mihomo crash after startup") {
 		t.Fatalf("expected DiagnosticInfo to contain log file paths and crash tail, got:\n%s", diag)
+	}
+	if !strings.Contains(diag, "Recent App Logs") || !strings.Contains(diag, "process failed") || strings.Contains(diag, "top-secret-app-tok") {
+		t.Fatalf("expected DiagnosticInfo to include redacted App logs, got:\n%s", diag)
 	}
 
 	// Verify SeedActiveStateFromDisk restores runtime ports from .runtime-config.yaml cleanly.

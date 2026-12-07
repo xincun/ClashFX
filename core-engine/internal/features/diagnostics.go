@@ -293,8 +293,10 @@ type DiagnosticBundleInput struct {
 	CoreLogFile      string
 	DaemonLogFile    string
 	ServiceLogFile   string
+	AppLogFile       string
 	RecentCoreLogs   []string
 	RecentDaemonLogs []string
+	RecentAppLogs    []string
 }
 
 // BuildRedactedDiagnosticReport creates a safe clipboard report with zero secrets,
@@ -338,6 +340,9 @@ func BuildRedactedDiagnosticReport(in DiagnosticBundleInput) string {
 		if in.ServiceLogFile != "" {
 			fmt.Fprintf(&b, "  Service Log: %s\n", in.ServiceLogFile)
 		}
+		if in.AppLogFile != "" {
+			fmt.Fprintf(&b, "  App Log: %s\n", in.AppLogFile)
+		}
 	}
 	if len(in.RecentCoreLogs) > 0 {
 		fmt.Fprintf(&b, "--- Recent Core Logs (Redacted, last %d lines) ---\n", len(in.RecentCoreLogs))
@@ -348,6 +353,12 @@ func BuildRedactedDiagnosticReport(in DiagnosticBundleInput) string {
 	if len(in.RecentDaemonLogs) > 0 {
 		fmt.Fprintf(&b, "--- Recent Daemon Logs (Redacted, last %d lines) ---\n", len(in.RecentDaemonLogs))
 		for _, line := range in.RecentDaemonLogs {
+			fmt.Fprintf(&b, "%s\n", redactLogLine(line))
+		}
+	}
+	if len(in.RecentAppLogs) > 0 {
+		fmt.Fprintf(&b, "--- Recent App Logs (Redacted, last %d lines) ---\n", len(in.RecentAppLogs))
+		for _, line := range in.RecentAppLogs {
 			fmt.Fprintf(&b, "%s\n", redactLogLine(line))
 		}
 	}

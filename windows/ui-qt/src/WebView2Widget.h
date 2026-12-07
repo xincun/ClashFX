@@ -24,6 +24,8 @@ public:
     void postJsonMessage(const QJsonObject& message);
     void reloadApp();
     void retryInitialize();
+    void runHealthProbe(const QString& reason);
+    QString diagnosticSummary() const;
 
 signals:
     void webViewReady();
@@ -43,6 +45,7 @@ private:
     void configureMappingAndNavigate();
     void installMetaCubeXDSubframeScripts();
     static QString readBundledCompatibilityJS();
+    QString readBundledIframeMonitorJS() const;
     QString resolvedUiRootDir() const;
 
     bool initStarted_ = false;
@@ -57,6 +60,16 @@ private:
     unsigned long long webMessageTokenValue_ = 0;
     unsigned long long newWindowTokenValue_ = 0;
     unsigned long long navStartingTokenValue_ = 0;
+    unsigned long long navCompletedTokenValue_ = 0;
+    unsigned long long frameNavStartingTokenValue_ = 0;
+    unsigned long long frameNavCompletedTokenValue_ = 0;
+    unsigned long long processFailedTokenValue_ = 0;
+    unsigned long long webResResponseTokenValue_ = 0;
+    unsigned long long domLoadedTokenValue_ = 0;
+    unsigned int browserPid_ = 0;
+    QString browserVersion_;
+    QString lastProcessFailed_;
+    QString lastNavError_;
 #endif
     ICoreWebView2Environment* env_ = nullptr;
     ICoreWebView2Controller* controller_ = nullptr;

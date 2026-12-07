@@ -59,7 +59,10 @@ english.LaunchAppDesc=Launch ClashFX
 Name: "desktopicon"; Description: "{cm:CreateDesktopShortcut}"; GroupDescription: "{cm:AdditionalShortcuts}"; Flags: unchecked
 
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "mihomo_core.exe"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Keep clashfx-service.exe first in the solid archive so PrepareToInstall can
+; ExtractTemporaryFile('clashfx-service.exe') quickly during reinstall/upgrade.
+Source: "{#SourceDir}\clashfx-service.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "mihomo_core.exe,clashfx-service.exe"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\mihomo_core.exe"; DestDir: "{app}"; DestName: "mihomo_core.bundled.exe"; Flags: ignoreversion
 Source: "MicrosoftEdgeWebView2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsWebView2Runtime
 
@@ -165,6 +168,39 @@ begin
   InternetSetOptionW(0, INTERNET_OPTION_REFRESH, 0, 0);
 end;
 
+procedure KillProtectedAIClientsIfLocked(ForUninstall: Boolean);
+var
+  HelperExe: String;
+  WorkDir: String;
+  ResultCode: Integer;
+begin
+  HelperExe := '';
+  WorkDir := '';
+  if not ForUninstall then
+  begin
+    // Always prefer the new installer's clashfx-service.exe so upgrades from older
+    // ClashFX versions still detect AI Lock and terminate protected AI apps before teardown.
+    try
+      ExtractTemporaryFile('clashfx-service.exe');
+      HelperExe := ExpandConstant('{tmp}\clashfx-service.exe');
+      WorkDir := ExpandConstant('{tmp}');
+    except
+      Log('ExtractTemporaryFile(clashfx-service.exe) failed; falling back to installed service binary');
+      HelperExe := '';
+    end;
+  end;
+  if (HelperExe = '') or (not FileExists(HelperExe)) then
+  begin
+    HelperExe := ExpandConstant('{app}\clashfx-service.exe');
+    WorkDir := ExpandConstant('{app}');
+  end;
+  if FileExists(HelperExe) then
+  begin
+    Log('Checking AI Lock state and terminating protected AI clients via ' + HelperExe);
+    Exec(HelperExe, 'kill-ai-clients --if-ai-lock-enabled', WorkDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;
+
 procedure StopRunningClashFXProcesses(ForUninstall: Boolean);
 var
   ResultCode: Integer;
@@ -175,6 +211,10 @@ var
   ExistingDaemon: String;
   ExistingSvc: String;
 begin
+  // Terminate protected AI clients BEFORE quitting daemon, stopping ClashFXService (WFP AI Guard),
+  // or tearing down TUN/system proxy so they cannot leak onto direct connections during reinstall/uninstall.
+  KillProtectedAIClientsIfLocked(ForUninstall);
+
   SysDir := ExpandConstant('{sys}');
   TaskkillExe := ExpandConstant('{sys}\taskkill.exe');
   ScExe := ExpandConstant('{sys}\sc.exe');

@@ -17,6 +17,12 @@ private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
 private final class LoopbackHTTPServer {
     private(set) var port: UInt16 = 0
 
+    var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
     private let webRootURL: URL
     private let acceptQueue = DispatchQueue(label: "com.clashfx.http.accept")
     private let workerQueue = DispatchQueue(label: "com.clashfx.http.worker", attributes: .concurrent)
@@ -40,7 +46,10 @@ private final class LoopbackHTTPServer {
         }
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return 0 }
+        guard fd >= 0 else {
+            AppLogger.shared.error("http-server", "socket() failed: errno=\(errno) (\(String(cString: strerror(errno))))")
+            return 0
+        }
 
         var yes: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -58,6 +67,7 @@ private final class LoopbackHTTPServer {
             }
         }
         guard bindRes == 0 else {
+            AppLogger.shared.error("http-server", "bind(127.0.0.1:0) failed: errno=\(errno) (\(String(cString: strerror(errno))))")
             Darwin.close(fd)
             return 0
         }
@@ -70,6 +80,7 @@ private final class LoopbackHTTPServer {
             }
         }
         guard nameRes == 0, Darwin.listen(fd, 64) == 0 else {
+            AppLogger.shared.error("http-server", "getsockname/listen failed: errno=\(errno) (\(String(cString: strerror(errno))))")
             Darwin.close(fd)
             return 0
         }
@@ -77,6 +88,7 @@ private final class LoopbackHTTPServer {
         listenFd = fd
         port = UInt16(bigEndian: boundAddr.sin_port)
         running = true
+        AppLogger.shared.info("http-server", "started loopback UI server on 127.0.0.1:\(port) root=\(webRootURL.path)")
 
         acceptQueue.async { [weak self] in
             self?.acceptLoop(listenFd: fd)
@@ -107,7 +119,17 @@ private final class LoopbackHTTPServer {
                 }
             }
             if clientFd < 0 {
-                if errno == EINTR { continue }
+                let err = errno
+                if err == EINTR { continue }
+                lock.lock()
+                let wasRunning = running
+                running = false
+                lock.unlock()
+                if wasRunning {
+                    AppLogger.shared.error("http-server", "acceptLoop exited unexpectedly on port \(port): errno=\(err) (\(String(cString: strerror(err))))")
+                } else {
+                    AppLogger.shared.info("http-server", "acceptLoop stopped cleanly (port=\(port))")
+                }
                 return
             }
             var noSigPipe: Int32 = 1
@@ -180,11 +202,15 @@ private final class LoopbackHTTPServer {
         }
 
         guard let fileData = try? Data(contentsOf: finalURL) else {
+            AppLogger.shared.warn("http-server", "404 Not Found: \(rawPath) -> \(finalURL.path)")
             sendResponse(fd: fd, status: "404 Not Found", contentType: "text/plain", body: Data("Not Found".utf8))
             return
         }
 
         let ctype = mimeType(for: finalURL.pathExtension.lowercased())
+        if finalURL.lastPathComponent == "index.html" {
+            AppLogger.shared.info("http-server", "200 OK \(method) \(rawPath) bytes=\(fileData.count)")
+        }
         sendResponse(
             fd: fd,
             status: "200 OK",
@@ -225,7 +251,15 @@ private final class LoopbackHTTPServer {
             while sent < payload.count {
                 let n = Darwin.write(fd, base.advanced(by: sent), payload.count - sent)
                 if n <= 0 {
-                    if errno == EINTR { continue }
+                    let err = errno
+                    if err == EINTR { continue }
+                    AppLogger.shared.logThrottled(
+                        key: "http-write-\(err)",
+                        interval: 15,
+                        component: "http-server",
+                        level: "WARN",
+                        "response write failed (status=\(status), sent=\(sent)/\(payload.count), errno=\(err): \(String(cString: strerror(err))))"
+                    )
                     return
                 }
                 sent += n
@@ -316,7 +350,10 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         }
 
         if serverPort > 0, let url = URL(string: "http://127.0.0.1:\(serverPort)/index.html") {
+            AppLogger.shared.info("webview", "initial load \(AppLogger.sanitizeURL(url))")
             webView.load(URLRequest(url: url))
+        } else {
+            AppLogger.shared.error("webview", "cannot load UI: LoopbackHTTPServer failed to start (port=\(serverPort), webRoot=\(webRoot.path))")
         }
     }
 
@@ -352,6 +389,8 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
     }
 
     func presentWindow(activateApp: Bool = true) {
+        let wasVisible = window.isVisible
+        let wasMini = window.isMiniaturized
         if activateApp {
             NSApp.setActivationPolicy(.regular)
         }
@@ -364,8 +403,51 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
             NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
             NSApp.activate(ignoringOtherApps: true)
         }
+        let runtime = (snapshot["runtime"] as? [String: Any]) ?? [:]
+        let apiPort = (runtime["api_port"] as? Int) ?? 0
+        let coreRunning = (snapshot["core_running"] as? Bool) ?? false
+        AppLogger.shared.info(
+            "console",
+            "presentWindow wasVisible=\(wasVisible) wasMini=\(wasMini) frame=\(Int(window.frame.width))x\(Int(window.frame.height)) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView.url)) isLoading=\(webView.isLoading) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
+        )
         pushWindowState()
         syncTelemetryState()
+        if !smokeMode {
+            probeWebViewHealth(reason: "present_window")
+        }
+    }
+
+    func diagnosticSummary() -> String {
+        let frameStr = "\(Int(window.frame.width))x\(Int(window.frame.height))"
+        return "visible=\(window.isVisible) frame=\(frameStr) uiReady=\(uiReady) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView.url)) isLoading=\(webView.isLoading) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
+    }
+
+    func logSystemWake() {
+        let runtime = (snapshot["runtime"] as? [String: Any]) ?? [:]
+        let apiPort = (runtime["api_port"] as? Int) ?? 0
+        let coreRunning = (snapshot["core_running"] as? Bool) ?? false
+        AppLogger.shared.info(
+            "console",
+            "systemWake visible=\(window.isVisible) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView.url)) isLoading=\(webView.isLoading) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
+        )
+        if window.isVisible && !smokeMode {
+            probeWebViewHealth(reason: "system_wake")
+        }
+    }
+
+    private func probeWebViewHealth(reason: String) {
+        let js = "typeof window.__clashfxHealthProbe === 'function' ? JSON.stringify(window.__clashfxHealthProbe('\(reason)')) : ('readyState=' + document.readyState + ',bodyChildren=' + (document.body ? document.body.children.length : -1))"
+        webView.evaluateJavaScript(js) { [weak self] result, error in
+            guard let self else { return }
+            if let error {
+                AppLogger.shared.error(
+                    "webview",
+                    "healthProbe(\(reason)) evaluateJavaScript FAILED: \(error.localizedDescription) webURL=\(AppLogger.sanitizeURL(self.webView.url)) uiReady=\(self.uiReady)"
+                )
+            } else {
+                AppLogger.shared.info("webview", "healthProbe(\(reason)): \(String(describing: result ?? "<nil>"))")
+            }
+        }
     }
 
     func applySnapshot(connected: Bool, snapshot: [String: Any]) {
@@ -401,8 +483,10 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         onHotkeyRecordingChanged?(false)
         if allowClose {
+            AppLogger.shared.info("console", "windowShouldClose -> closing (allowClose=true)")
             return true
         }
+        AppLogger.shared.info("console", "windowShouldClose -> hiding to tray (page=\(currentPage))")
         sender.orderOut(nil)
         telemetryConnections = false
         syncTelemetryState()
@@ -450,6 +534,10 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
                 decisionHandler(.allow)
                 return
             }
+            AppLogger.shared.warn(
+                "webview",
+                "decidePolicyFor mainFrame CANCEL url=\(AppLogger.sanitizeURL(url)) expectedPort=\(uiPort) navType=\(navigationAction.navigationType.rawValue)"
+            )
             if scheme == "http" || scheme == "https" {
                 NSWorkspace.shared.open(url)
             }
@@ -467,10 +555,67 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
             decisionHandler(.allow)
             return
         }
+        AppLogger.shared.warn(
+            "webview",
+            "decidePolicyFor subframe CANCEL url=\(AppLogger.sanitizeURL(url)) apiPort=\(apiPort) uiPort=\(uiPort) navType=\(navigationAction.navigationType.rawValue)"
+        )
         if navigationAction.navigationType == .linkActivated && (scheme == "http" || scheme == "https") {
             NSWorkspace.shared.open(url)
         }
         decisionHandler(.cancel)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        if let httpResp = navigationResponse.response as? HTTPURLResponse,
+           (httpResp.statusCode < 200 || httpResp.statusCode >= 400) {
+            AppLogger.shared.warn(
+                "webview",
+                "navigationResponse HTTP \(httpResp.statusCode) isMainFrame=\(navigationResponse.isForMainFrame) url=\(AppLogger.sanitizeURL(httpResp.url)) mime=\(httpResp.mimeType ?? "")"
+            )
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        AppLogger.shared.info("webview", "didStartProvisionalNavigation url=\(AppLogger.sanitizeURL(webView.url))")
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        AppLogger.shared.info("webview", "didCommit url=\(AppLogger.sanitizeURL(webView.url))")
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        AppLogger.shared.info("webview", "didFinish url=\(AppLogger.sanitizeURL(webView.url))")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        AppLogger.shared.error(
+            "webview",
+            "didFailProvisionalNavigation domain=\(nsErr.domain) code=\(nsErr.code) desc=\(nsErr.localizedDescription) url=\(AppLogger.sanitizeURL(webView.url))"
+        )
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        AppLogger.shared.error(
+            "webview",
+            "didFail domain=\(nsErr.domain) code=\(nsErr.code) desc=\(nsErr.localizedDescription) url=\(AppLogger.sanitizeURL(webView.url))"
+        )
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let runtime = (snapshot["runtime"] as? [String: Any]) ?? [:]
+        let apiPort = (runtime["api_port"] as? Int) ?? 0
+        let coreRunning = (snapshot["core_running"] as? Bool) ?? false
+        AppLogger.shared.error(
+            "webview",
+            "CRITICAL webViewWebContentProcessDidTerminate! visible=\(window.isVisible) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView.url)) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
+        )
     }
 
     func webView(
@@ -560,6 +705,13 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
               origin.protocol.lowercased() == "http",
               origin.host.lowercased() == "127.0.0.1",
               origin.port == Int(httpServer.port) else {
+            AppLogger.shared.logThrottled(
+                key: "script-origin-reject",
+                interval: 15,
+                component: "webview",
+                level: "WARN",
+                "rejected WKScriptMessage from origin=\(origin.protocol)://\(origin.host):\(origin.port) isMainFrame=\(message.frameInfo.isMainFrame) expectedPort=\(httpServer.port)"
+            )
             return
         }
         guard let msg = message.body as? [String: Any],
@@ -570,8 +722,27 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         switch type {
         case "ui_ready":
             uiReady = true
+            let runtime = (snapshot["runtime"] as? [String: Any]) ?? [:]
+            let apiPort = (runtime["api_port"] as? Int) ?? 0
+            let coreRunning = (snapshot["core_running"] as? Bool) ?? false
+            AppLogger.shared.info("webview", "received ui_ready (connected=\(connected), coreRunning=\(coreRunning), apiPort=\(apiPort), page=\(currentPage))")
             pushInitPayload()
             syncTelemetryState()
+        case "app_log":
+            let level = (msg["level"] as? String) ?? "INFO"
+            let source = (msg["source"] as? String) ?? "app-web"
+            let text = (msg["message"] as? String) ?? ""
+            var detailSuffix = ""
+            if let detail = msg["detail"], !(detail is NSNull) {
+                if let str = detail as? String, !str.isEmpty {
+                    detailSuffix = " detail=\(str)"
+                } else if JSONSerialization.isValidJSONObject(detail),
+                          let dData = try? JSONSerialization.data(withJSONObject: detail, options: []),
+                          let dStr = String(data: dData, encoding: .utf8), !dStr.isEmpty {
+                    detailSuffix = " detail=\(dStr)"
+                }
+            }
+            AppLogger.shared.log(source, level, text + detailSuffix)
         case "nav_sync":
             if let pageIdx = msg["page"] as? Int, pageIdx >= 0 && pageIdx <= 6 {
                 currentPage = pageIdx
@@ -627,8 +798,19 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
               let jsonStr = String(data: data, encoding: .utf8) else {
             return
         }
+        let msgType = (payload["type"] as? String) ?? "unknown"
         let js = "window.__clashfxReceive && window.__clashfxReceive(\(jsonStr));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        webView.evaluateJavaScript(js) { _, error in
+            guard let error else { return }
+            let interval: TimeInterval = (msgType == "telemetry" || msgType == "state") ? 20 : 3
+            AppLogger.shared.logThrottled(
+                key: "evaljs-\(msgType)",
+                interval: interval,
+                component: "webview",
+                level: "ERROR",
+                "evaluateJavaScript failed (msgType=\(msgType)): \(error.localizedDescription)"
+            )
+        }
     }
 
     private func pushWindowState() {
@@ -761,6 +943,15 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
                     parsedData = str
                 }
             }
+            if !ok {
+                AppLogger.shared.logThrottled(
+                    key: "mihomo-\(method)-\(path)-\(status)",
+                    interval: 15,
+                    component: "mihomo-api",
+                    level: "WARN",
+                    "\(method) \(path) failed (port=\(apiPort), status=\(status), err=\(error?.localizedDescription ?? ""))"
+                )
+            }
             DispatchQueue.main.async {
                 self?.postJsonMessage([
                     "type": "mihomo_result",
@@ -876,8 +1067,14 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
             }
 
         case "reload_ui":
+            AppLogger.shared.info("webview", "native reload_ui requested (webURL=\(AppLogger.sanitizeURL(webView.url)), httpRunning=\(httpServer.isRunning):\(httpServer.port))")
             webView.reload()
             replyOk([:])
+
+        case "probe_console_health":
+            let reason = (msg["reason"] as? String) ?? "unknown"
+            probeConsoleBackendHealth(reason: reason)
+            replyOk(["probed": true])
 
         case "set_hotkey_recording":
             let active = (msg["active"] as? Bool) ?? false
@@ -886,6 +1083,44 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
 
         default:
             replyErr("Unknown native action")
+        }
+    }
+
+    private func probeConsoleBackendHealth(reason: String) {
+        let runtime = (snapshot["runtime"] as? [String: Any]) ?? [:]
+        let apiPort = (runtime["api_port"] as? Int) ?? 0
+        let secret = (runtime["api_secret"] as? String) ?? ""
+        let coreRunning = (snapshot["core_running"] as? Bool) ?? false
+        let dashUrl = (snapshot["dashboard_url"] as? String) ?? ""
+        AppLogger.shared.info(
+            "console-probe",
+            "start reason=\(reason) visible=\(window.isVisible) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) secretSet=\(!secret.isEmpty) dashUrl=\(AppLogger.sanitize(dashUrl)) webURL=\(AppLogger.sanitizeURL(webView.url)) isLoading=\(webView.isLoading) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
+        )
+        guard apiPort > 0 else {
+            AppLogger.shared.warn("console-probe", "skipping HTTP probe (reason=\(reason)): apiPort=\(apiPort)")
+            return
+        }
+        for endpoint in ["/version", "/ui/"] {
+            guard let url = URL(string: "http://127.0.0.1:\(apiPort)\(endpoint)") else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 4.0)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            if !secret.isEmpty {
+                req.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
+            }
+            let started = Date()
+            URLSession.shared.dataTask(with: req) { data, response, error in
+                let ms = Int(Date().timeIntervalSince(started) * 1000)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let bytes = data?.count ?? 0
+                if let error {
+                    AppLogger.shared.error("console-probe", "GET 127.0.0.1:\(apiPort)\(endpoint) FAILED (\(ms)ms): \(error.localizedDescription)")
+                } else if status < 200 || status >= 400 {
+                    let preview = String(data: (data ?? Data()).prefix(160), encoding: .utf8) ?? ""
+                    AppLogger.shared.warn("console-probe", "GET 127.0.0.1:\(apiPort)\(endpoint) HTTP \(status) bytes=\(bytes) (\(ms)ms) body=\(preview)")
+                } else {
+                    AppLogger.shared.info("console-probe", "GET 127.0.0.1:\(apiPort)\(endpoint) HTTP \(status) bytes=\(bytes) (\(ms)ms)")
+                }
+            }.resume()
         }
     }
 
@@ -989,6 +1224,18 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard session === trafficSession else { return }
+        if let error {
+            let nsErr = error as NSError
+            if !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
+                AppLogger.shared.logThrottled(
+                    key: "traffic-stream-err",
+                    interval: 30,
+                    component: "telemetry",
+                    level: "WARN",
+                    "traffic stream ended on port \(activeTrafficPort): domain=\(nsErr.domain) code=\(nsErr.code) desc=\(nsErr.localizedDescription)"
+                )
+            }
+        }
         trafficTask = nil
         trafficSession?.finishTasksAndInvalidate()
         trafficSession = nil
@@ -1060,13 +1307,22 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         return ""
     }
 
+    private func readBundledIframeMonitorJS() -> String {
+        let resDir = client.config.resourceDir
+        let path = (resDir as NSString).appendingPathComponent("web/iframe-monitor.js")
+        return (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+    }
+
     private func installSubframeScripts(controller: WKUserContentController, serverPort: UInt16) {
         let parentOrigin = "http://127.0.0.1:\(serverPort)"
         let compatJs = readBundledCompatJS()
+        let monitorJs = readBundledIframeMonitorJS()
         let script = """
         (function() {
           if (window === window.top) return;
           if (location.hostname !== '127.0.0.1' && location.hostname !== 'localhost') return;
+          window.__CLASHFX_PARENT_ORIGIN__ = '\(parentOrigin)';
+        \(monitorJs)
 
           var cfxSecret = '';
           var cfxTheme = '';

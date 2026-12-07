@@ -44,7 +44,7 @@ public slots:
     void openDiagnosticsDialog(const QString& preselectNode = QString());
     void openSettingsDialog();
     void requestInteractiveQuit();
-    void quitAll(bool forceRestoreProxy = false, bool killAiClients = false);
+    void quitAll(bool forceRestoreProxy = false, bool killAiClients = false, bool killAiIfLocked = false);
 
 private slots:
     void onConnectionChanged(bool connected);
@@ -77,6 +77,7 @@ private:
     void copyDiagnosticInfo();
     void checkForUpdates();
     void showAboutBox();
+    void logAppHeartbeat();
     QWidget* modalDialogParent() const;
 
     DaemonClient* client_ = nullptr;
@@ -90,6 +91,8 @@ private:
     QNetworkReply* trafficReply_ = nullptr;
     QByteArray trafficBuffer_;
     QTimer* trafficReconnectTimer_ = nullptr;
+    QTimer* heartbeatTimer_ = nullptr;
+    qint64 launchedEpochMs_ = 0;
     int activeTrafficPort_ = 0;
     QString activeTrafficSecret_;
     qint64 liveUpRate_ = 0;
@@ -102,6 +105,7 @@ private:
     bool daemonQuitSent_ = false;
     bool forceRestoreOnQuit_ = false;
     bool killAiClientsOnQuit_ = false;
+    bool killAiIfLockedOnQuit_ = false;
     bool promptingQuit_ = false;
     QString lastAlertSig_;
     bool wasInCoreAlert_ = false;

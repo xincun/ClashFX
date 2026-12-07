@@ -9,6 +9,7 @@ AI 专用锁定在 **macOS** 与 **Windows** 上共用同一套策略引擎（�
 - **入口**：控制中心左侧 **AI 锁定** 页面，或系统托盘菜单 → **AI 锁定**。
 - **目标限制**：只能绑定具体出站节点；`DIRECT`、`REJECT`、`COMPATIBLE`、`PASS`、`REJECT-DROP` 等内置策略项不会作为可锁定目标。
 - **联动保护**：启用 AI 锁定后会自动锁定为 **Rule（规则）模式 + 增强模式（TUN）+ 系统代理**，并保存锁定前的网络状态 snapshot（停用锁定时恢复）。正常退出 ClashFX 时会恢复系统代理以确保正常网页及 Captive Portal 认证可用；若此时 AI 锁定处于开启状态，交互式退出会弹窗提醒是否先关闭运行中的受保护 AI 工具，再依次恢复系统代理并停用 TUN，避免 AI 客户端在退出后直连窜网。
+- **安装包重装与卸载保护**：使用 macOS 安装包（`ClashFX.pkg`）或 Windows 安装程序（`ClashFX-Setup-*.exe`）覆盖重装，以及在 Windows 上卸载 ClashFX 时，安装程序会先检测持久化配置（`settings.json` / `ai-guard-state.json`）中的 AI 锁定状态；若 AI 锁定处于开启状态，会在退出旧版 ClashFX、停用特权服务与拆掉 TUN / 防漏网护盾**之前**自动结束受保护的 AI 客户端，避免升级或卸载窗口期直连窜网（未开启 AI 锁定时不会误杀）。
 
 ---
 

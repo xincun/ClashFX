@@ -22,6 +22,7 @@ final class TrayController: NSObject, NSMenuDelegate, URLSessionDataDelegate {
     private var i18nObserverID: UUID?
     private(set) var forceRestoreProxyOnQuit = false
     private(set) var headlessQuitOnTerminate = false
+    private(set) var killAiIfLockedOnQuit = false
 
     private var liveUpRate: Int64 = 0
     private var liveDownRate: Int64 = 0
@@ -154,6 +155,7 @@ final class TrayController: NSObject, NSMenuDelegate, URLSessionDataDelegate {
         rebuildVisualsAndMenu()
 
         if !smokeMode && !failedHotkeys.isEmpty {
+            AppLogger.shared.warn("hotkey", "failed to register hotkeys: \(failedHotkeys.joined(separator: ", "))")
             let msg = L("全局快捷键已被其他程序占用或格式无效: ", "Global hotkey unavailable or already in use: ")
                 + failedHotkeys.joined(separator: ", ")
             DispatchQueue.main.async { [weak self] in
@@ -172,6 +174,7 @@ final class TrayController: NSObject, NSMenuDelegate, URLSessionDataDelegate {
                 let sig = "\(health)|\(guardMode)|\((snap["last_crash_at"] as? String) ?? "")"
                 if sig != lastAlertSig {
                     lastAlertSig = sig
+                    AppLogger.shared.error("tray", "core outage alert posted (health=\(health), guardMode=\(guardMode), aiLocked=\(aiLocked))")
                     let msg = aiLocked
                         ? L("代理内核异常中断，AI 防漏网护栏已拦截直连以防暴露真实 IP。请点击菜单栏「立即重启代理内核」或查看日志。",
                             "Proxy core stopped unexpectedly. AI Leak Guard is blocking direct egress to prevent real IP exposure. Click Restart Proxy Core in the menu bar.")
@@ -198,6 +201,10 @@ final class TrayController: NSObject, NSMenuDelegate, URLSessionDataDelegate {
     }
 
     func handleExternalCommand(_ message: String) {
+        let logMsg = message.lowercased().hasPrefix("uri:") || message.lowercased().hasPrefix("clash://") || message.lowercased().hasPrefix("clashfx://")
+            ? "URI:[REDACTED]"
+            : message
+        AppLogger.shared.info("tray", "handleExternalCommand: \(logMsg)")
         if message.lowercased().hasPrefix("uri:") {
             let uri = String(message.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
             importSchemeUri(uri)
@@ -220,15 +227,16 @@ final class TrayController: NSObject, NSMenuDelegate, URLSessionDataDelegate {
         } else if message == "--open-settings" {
             openSettingsDialog()
         } else if message == "--quit" {
-            quitAll(forceRestoreProxy: false, headless: true)
+            quitAll(forceRestoreProxy: false, headless: true, killAiIfLocked: true)
         } else if message == "--quit-uninstall" {
-            quitAll(forceRestoreProxy: true, headless: true)
+            quitAll(forceRestoreProxy: true, headless: true, killAiIfLocked: true)
         } else if message.lowercased().hasPrefix("clash://") || message.lowercased().hasPrefix("clashfx://") {
             importSchemeUri(message)
         }
     }
 
     func openConsole() {
+        AppLogger.shared.info("tray", "openConsole")
         consoleWindow.navigateTo(page: 0)
         consoleWindow.presentWindow()
     }
@@ -292,12 +300,15 @@ final class TrayController: NSObject, NSMenuDelegate, URLSessionDataDelegate {
         }
     }
 
-    func quitAll(forceRestoreProxy: Bool, headless: Bool = false) {
+    func quitAll(forceRestoreProxy: Bool, headless: Bool = false, killAiIfLocked: Bool = false) {
         if forceRestoreProxy {
             forceRestoreProxyOnQuit = true
         }
         if headless {
             headlessQuitOnTerminate = true
+        }
+        if killAiIfLocked {
+            killAiIfLockedOnQuit = true
         }
         NSApp.terminate(nil)
     }
@@ -305,6 +316,7 @@ final class TrayController: NSObject, NSMenuDelegate, URLSessionDataDelegate {
     func resetQuitFlags() {
         forceRestoreProxyOnQuit = false
         headlessQuitOnTerminate = false
+        killAiIfLockedOnQuit = false
     }
 
     func stopTrafficStreamForQuit() {
@@ -314,6 +326,7 @@ final class TrayController: NSObject, NSMenuDelegate, URLSessionDataDelegate {
     // MARK: - Hotkeys
 
     private func onOpenMainWindowHotkey() {
+        AppLogger.shared.info("hotkey", "triggered openMainWindow")
         if isMenuOpen {
             trayMenu.cancelTracking()
         }
@@ -322,6 +335,7 @@ final class TrayController: NSObject, NSMenuDelegate, URLSessionDataDelegate {
 
     private func onToggleSystemProxyHotkey() {
         guard !snapshot.isEmpty else { return }
+        AppLogger.shared.info("hotkey", "triggered toggleSystemProxy")
         let settings = (snapshot["settings"] as? [String: Any]) ?? [:]
         if (settings["claudeProxyLockEnabled"] as? Bool) ?? false {
             showAlert(
@@ -342,6 +356,7 @@ final class TrayController: NSObject, NSMenuDelegate, URLSessionDataDelegate {
 
     private func onSwitchModeHotkey() {
         guard !snapshot.isEmpty else { return }
+        AppLogger.shared.info("hotkey", "triggered switchOutboundMode")
         let settings = (snapshot["settings"] as? [String: Any]) ?? [:]
         if (settings["claudeProxyLockEnabled"] as? Bool) ?? false {
             showAlert(
@@ -845,6 +860,7 @@ final class TrayController: NSObject, NSMenuDelegate, URLSessionDataDelegate {
     }
 
     @objc private func onMenuItemInvoked(_ sender: NSMenuItem) {
+        AppLogger.shared.info("tray-menu", "clicked \"\(sender.title)\"")
         actionMap[sender.tag]?()
     }
 

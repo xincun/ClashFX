@@ -5,10 +5,48 @@ package ailock
 import (
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+var enableDebugPrivOnce sync.Once
+
+// enableDebugPrivilegeWindows best-effort enables SeDebugPrivilege on the current
+// process token so elevated installers (Administrator/SYSTEM) can query image paths
+// and terminate protected AI apps running in other user sessions or WindowsApps containers.
+func enableDebugPrivilegeWindows() {
+	enableDebugPrivOnce.Do(func() {
+		var tok windows.Token
+		if err := windows.OpenProcessToken(
+			windows.CurrentProcess(),
+			windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY,
+			&tok,
+		); err != nil {
+			return
+		}
+		defer tok.Close()
+
+		privName, err := windows.UTF16PtrFromString("SeDebugPrivilege")
+		if err != nil {
+			return
+		}
+		var luid windows.LUID
+		if err := windows.LookupPrivilegeValue(nil, privName, &luid); err != nil {
+			return
+		}
+		tp := windows.Tokenprivileges{
+			PrivilegeCount: 1,
+			Privileges: [1]windows.LUIDAndAttributes{{
+				Luid:       luid,
+				Attributes: windows.SE_PRIVILEGE_ENABLED,
+			}},
+		}
+		_ = windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil)
+	})
+}
 
 func queryProcessImagePathWindows(pid uint32) string {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
@@ -26,6 +64,8 @@ func queryProcessImagePathWindows(pid uint32) string {
 }
 
 func listOSProcesses() ([]ProcessEntry, error) {
+	enableDebugPrivilegeWindows()
+
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil, err
@@ -61,8 +101,13 @@ func listOSProcesses() ([]ProcessEntry, error) {
 }
 
 func terminatePIDs(pids []int) int {
-	terminated := 0
+	enableDebugPrivilegeWindows()
+
+	// Issue TerminateProcess to all matched PIDs first so parent processes cannot
+	// respawn helper children while we wait on earlier handles to finish exiting.
+	handles := make([]windows.Handle, 0, len(pids))
 	seen := make(map[int]bool, len(pids))
+	terminated := 0
 	for _, pid := range pids {
 		if pid <= 0 || seen[pid] {
 			continue
@@ -73,8 +118,21 @@ func terminatePIDs(pids []int) int {
 			continue
 		}
 		if tErr := windows.TerminateProcess(h, 1); tErr == nil {
-			_, _ = windows.WaitForSingleObject(h, 1000)
 			terminated++
+			handles = append(handles, h)
+		} else {
+			_ = windows.CloseHandle(h)
+		}
+	}
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for _, h := range handles {
+		if remaining := time.Until(deadline); remaining > 0 {
+			waitMs := uint32(remaining.Milliseconds())
+			if waitMs == 0 {
+				waitMs = 1
+			}
+			_, _ = windows.WaitForSingleObject(h, waitMs)
 		}
 		_ = windows.CloseHandle(h)
 	}

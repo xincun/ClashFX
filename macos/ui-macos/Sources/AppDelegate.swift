@@ -14,8 +14,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var consoleWindow: ConsoleWindowController?
     private var trayController: TrayController?
     private var captiveMonitor: CaptivePortalMonitor?
+    private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var powerOffObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
+    private var heartbeatTimer: Timer?
+    private let launchedAt = Date()
     private var instanceLockFd: Int32 = -1
     private var controlListenFd: Int32 = -1
     private var controlSocketPath = ""
@@ -46,7 +50,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if startupCmd == "--quit" || startupCmd == "--quit-uninstall" {
             let tempClient = DaemonClient(config: config)
-            _ = tempClient.sendQuitDaemonSync(forceRestoreProxy: startupCmd == "--quit-uninstall", timeoutSeconds: 2)
+            _ = tempClient.sendQuitDaemonSync(
+                forceRestoreProxy: startupCmd == "--quit-uninstall",
+                killAiIfLocked: true,
+                timeoutSeconds: 2
+            )
             stopControlSocket()
             if instanceLockFd >= 0 {
                 Darwin.close(instanceLockFd)
@@ -54,6 +62,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             exit(0)
         }
+        AppLogger.shared.configure(dataDir: config.dataDir)
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        let bundleVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
+        AppLogger.shared.info(
+            "app",
+            "launch ClashFX \(bundleVer) pid=\(getpid()) macOS=\(osVer) pipe=\(config.pipePath) dataDir=\(config.dataDir.isEmpty ? "<default>" : config.dataDir) resourceDir=\(config.resourceDir) dashboardDir=\(config.dashboardDir) background=\(backgroundStart) smokeMs=\(smokeTestMs) log=\(AppLogger.shared.path)"
+        )
         installStandardMenus()
 
         let client = DaemonClient(config: config)
@@ -87,12 +102,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.captiveMonitor = monitor
         }
 
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            AppLogger.shared.info("power", "NSWorkspace.willSleepNotification (consoleVisible=\(self?.consoleWindow?.isVisible ?? false))")
+        }
+
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            AppLogger.shared.info("power", "NSWorkspace.didWakeNotification -> calling power_resume")
             self?.daemonClient?.call(method: "power_resume")
+            self?.consoleWindow?.logSystemWake()
         }
 
         powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -100,7 +125,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            AppLogger.shared.info("power", "NSWorkspace.willPowerOffNotification")
             self?.poweringOff = true
+        }
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let screens = NSScreen.screens.map { "\(Int($0.frame.width))x\(Int($0.frame.height))@\(String(format: "%.1f", $0.backingScaleFactor))x" }.joined(separator: ",")
+            AppLogger.shared.info("display", "didChangeScreenParameters screens=[\(screens)] consoleVisible=\(self?.consoleWindow?.isVisible ?? false)")
+        }
+
+        if smokeTestMs == 0 {
+            let hb = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in
+                self?.logAppHeartbeat()
+            }
+            RunLoop.main.add(hb, forMode: .common)
+            heartbeatTimer = hb
         }
 
         if !startupUri.isEmpty {
@@ -177,11 +220,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.isPromptingQuit = false
 
                 if choice == .alertThirdButtonReturn {
+                    AppLogger.shared.info("app", "AI lock quit prompt -> Cancel")
                     self.trayController?.resetQuitFlags()
                     NSApp.reply(toApplicationShouldTerminate: false)
                     return
                 }
                 self.killAiClientsOnQuit = (choice == .alertFirstButtonReturn)
+                AppLogger.shared.info("app", "AI lock quit prompt -> \(self.killAiClientsOnQuit ? "Close AI Tools & Quit" : "Quit Only") (detected=\(names.count))")
                 self.quitPromptConfirmed = true
                 self.proceedWithDaemonQuit(client: client)
             }
@@ -197,6 +242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         isTerminating = true
+        AppLogger.shared.info("app", "proceedWithDaemonQuit (forceRestore=\(trayController?.forceRestoreProxyOnQuit ?? false), killAi=\(killAiClientsOnQuit), poweringOff=\(poweringOff))")
         trayController?.stopTrafficStreamForQuit()
         consoleWindow?.setAllowClose(true)
         client.stopReconnect()
@@ -207,6 +253,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if killAiClientsOnQuit {
             params["kill_ai_clients"] = true
+        }
+        if trayController?.killAiIfLockedOnQuit == true {
+            params["kill_ai_if_locked"] = true
         }
 
         var replied = false
@@ -227,9 +276,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func logAppHeartbeat() {
+        let uptimeMin = Int(Date().timeIntervalSince(launchedAt) / 60.0)
+        let rssMB = AppLogger.processMemoryMB()
+        let connected = daemonClient?.isConnected ?? false
+        let snap = daemonClient?.snapshot ?? [:]
+        let coreRunning = (snap["core_running"] as? Bool) ?? false
+        let runtime = (snap["runtime"] as? [String: Any]) ?? [:]
+        let apiPort = (runtime["api_port"] as? Int) ?? 0
+        let consoleSummary = consoleWindow?.diagnosticSummary() ?? "none"
+        AppLogger.shared.info(
+            "heartbeat",
+            String(format: "uptime=%dm rssMB=%.1f daemonConnected=%@ coreRunning=%@ apiPort=%d console=(%@)",
+                   uptimeMin, rssMB, connected ? "true" : "false", coreRunning ? "true" : "false", apiPort, consoleSummary)
+        )
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        AppLogger.shared.info("app", "applicationWillTerminate")
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
         captiveMonitor?.stop()
         captiveMonitor = nil
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+            self.sleepObserver = nil
+        }
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -237,6 +309,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let powerOffObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(powerOffObserver)
             self.powerOffObserver = nil
+        }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
         }
         stopControlSocket()
         if instanceLockFd >= 0 {

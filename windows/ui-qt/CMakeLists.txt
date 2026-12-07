@@ -37,6 +37,8 @@ endif()
 
 set(CLASHFX_UI_SOURCES
     src/main.cpp
+    src/AppLogger.h
+    src/AppLogger.cpp
     src/I18n.h
     src/I18n.cpp
     src/DaemonClient.h

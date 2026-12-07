@@ -1908,3 +1908,79 @@ rules:
 		t.Fatalf("expected stale captive hint to self-heal and restore system proxy, got %+v", st4)
 	}
 }
+
+func TestShutdownWithOptionsKillAIIfLockedMatrix(t *testing.T) {
+	cases := []struct {
+		name      string
+		aiLocked  bool
+		opts      ShutdownOptions
+		wantCalls int
+	}{
+		{
+			name:      "locked_explicit_quit_only_preserves_user_choice",
+			aiLocked:  true,
+			opts:      ShutdownOptions{KillAIClients: false, KillAIIfLocked: false},
+			wantCalls: 0,
+		},
+		{
+			name:      "locked_explicit_kill_ai_clients",
+			aiLocked:  true,
+			opts:      ShutdownOptions{KillAIClients: true, KillAIIfLocked: false},
+			wantCalls: 1,
+		},
+		{
+			name:      "locked_headless_kill_ai_if_locked",
+			aiLocked:  true,
+			opts:      ShutdownOptions{KillAIClients: false, KillAIIfLocked: true},
+			wantCalls: 1,
+		},
+		{
+			name:      "unlocked_headless_kill_ai_if_locked_is_noop",
+			aiLocked:  false,
+			opts:      ShutdownOptions{KillAIClients: false, KillAIIfLocked: true},
+			wantCalls: 0,
+		},
+	}
+
+	origTerm := terminateRunningAIClientsFn
+	t.Cleanup(func() {
+		terminateRunningAIClientsFn = origTerm
+	})
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			appData := t.TempDir()
+			binDir := t.TempDir()
+			srv, err := NewServer(filepath.Join(appData, "d.sock"), Config{AppDataDir: appData, BinDir: binDir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng := srv.Engine()
+			if tc.aiLocked {
+				if _, err := eng.store.UpdateSettings(func(s *profile.AppSettings) error {
+					s.AILockEnabled = true
+					s.AILockTarget = "NodeA"
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			calls := 0
+			var gotCfgDir string
+			terminateRunningAIClientsFn = func(cfgDir string) (int, error) {
+				calls++
+				gotCfgDir = cfgDir
+				return 1, nil
+			}
+
+			eng.ShutdownWithOptions(tc.opts)
+			if calls != tc.wantCalls {
+				t.Fatalf("terminateRunningAIClientsFn calls = %d, want %d", calls, tc.wantCalls)
+			}
+			if tc.wantCalls > 0 && filepath.Clean(gotCfgDir) != filepath.Clean(appData) {
+				t.Fatalf("terminateRunningAIClientsFn cfgDir = %q, want %q", gotCfgDir, appData)
+			}
+		})
+	}
+}

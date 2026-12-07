@@ -4,6 +4,7 @@
 #include "ModernWidgets.h"
 #include "TrayController.h"
 #include "TrayIconGenerator.h"
+#include "AppLogger.h"
 
 #include <QApplication>
 #include <QColor>
@@ -12,6 +13,7 @@
 #include <QLocalSocket>
 #include <QPalette>
 #include <QStyleFactory>
+#include <QSysInfo>
 #include <QThread>
 #include <QTimer>
 
@@ -245,11 +247,26 @@ int main(int argc, char* argv[]) {
     }
     if (isQuitCmd) {
         clashfx::DaemonClient tempClient(customDaemonPipe, customDataDir);
-        tempClient.sendQuitDaemonSync(startupCmd == QStringLiteral("CMD:--quit-uninstall"), 600);
+        tempClient.sendQuitDaemonSync(startupCmd == QStringLiteral("CMD:--quit-uninstall"), 600, false, true);
         return 0;
     }
 
     const bool showInitially = (!backgroundStart || smokeTestMs > 0);
+    clashfx::AppLogger::instance().init(customDataDir);
+    clashfx::AppLogger::instance().info(
+        QStringLiteral("app"),
+        QStringLiteral("launch clashfx-ui %1 pid=%2 os=%3 arch=%4 qt=%5 pipe=%6 dataDir=%7 background=%8 smokeMs=%9 log=%10")
+            .arg(QCoreApplication::applicationVersion(),
+                 QString::number(QCoreApplication::applicationPid()),
+                 QSysInfo::prettyProductName(),
+                 QSysInfo::currentCpuArchitecture(),
+                 QString::fromLatin1(qVersion()),
+                 customDaemonPipe.isEmpty() ? QStringLiteral("<default>") : customDaemonPipe,
+                 customDataDir.isEmpty() ? QStringLiteral("<default>") : customDataDir,
+                 backgroundStart ? QStringLiteral("true") : QStringLiteral("false"),
+                 QString::number(smokeTestMs),
+                 clashfx::AppLogger::instance().logFilePath()));
+
     clashfx::DaemonClient client(customDaemonPipe, customDataDir);
     clashfx::TrayController controller(&client, uiServerName, showInitially, smokeTestMs > 0);
     if (!controller.startSingleInstanceServer() && smokeTestMs <= 0) {
@@ -274,5 +291,7 @@ int main(int argc, char* argv[]) {
         });
     }
 
-    return app.exec();
+    const int exitCode = app.exec();
+    clashfx::AppLogger::instance().info(QStringLiteral("app"), QStringLiteral("app.exec exiting with code=%1").arg(exitCode));
+    return exitCode;
 }

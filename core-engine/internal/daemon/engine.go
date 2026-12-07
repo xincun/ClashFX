@@ -114,6 +114,7 @@ type DaemonSnapshot struct {
 	CoreLogFile            string                             `json:"core_log_file,omitempty"`
 	DaemonLogFile          string                             `json:"daemon_log_file,omitempty"`
 	ServiceLogFile         string                             `json:"service_log_file,omitempty"`
+	AppLogFile             string                             `json:"app_log_file,omitempty"`
 	ProxyGroups            []ProxyGroupView                   `json:"proxy_groups"`
 	DefaultRuleTarget      string                             `json:"default_rule_target,omitempty"`
 	AILockCandidates       []ailock.CandidateNode             `json:"ai_lock_candidates"`
@@ -164,6 +165,8 @@ type Engine struct {
 	coreDownSince     time.Time
 	healthFailCount   int
 	lastRecoveryTryAt time.Time
+	lastSvcErrLogAt   time.Time
+	lastZeroAPILogAt  time.Time
 	cachedNetSig      features.ActiveNetworkSignature
 	cachedNetSigAt    time.Time
 	proxyGroupsMu     sync.RWMutex
@@ -174,6 +177,7 @@ type Engine struct {
 	providerSubInfo   *subscription.UserInfo
 	logsDir           string
 	daemonLog         *applog.RotatingFile
+	startedAt         time.Time
 
 	shutdownOnce sync.Once
 	stopBgCh     chan struct{}
@@ -239,6 +243,7 @@ func NewEngine(cfg Config, onPush func()) (*Engine, error) {
 		coreHelper:      helper,
 		logsDir:         logsDir,
 		daemonLog:       daemonLog,
+		startedAt:       time.Now(),
 		captiveDetector: features.DetectCaptivePortal,
 		stopBgCh:        make(chan struct{}),
 		onPush:          onPush,
@@ -383,9 +388,12 @@ func (e *Engine) Start(ctx context.Context) error {
 	return nil
 }
 
+var terminateRunningAIClientsFn = ailock.TerminateRunningAIClients
+
 type ShutdownOptions struct {
 	ForceRestoreProxy bool
 	KillAIClients     bool
+	KillAIIfLocked    bool
 }
 
 func (e *Engine) Shutdown() {
@@ -404,7 +412,7 @@ func (e *Engine) ShutdownWithOptions(opts ShutdownOptions) {
 		e.statusMu.Unlock()
 		close(e.stopBgCh)
 
-		e.logf("INFO", "shutting down clashfx-daemon (force_restore=%v, kill_ai_clients=%v)", opts.ForceRestoreProxy, opts.KillAIClients)
+		e.logf("INFO", "shutting down clashfx-daemon (force_restore=%v, kill_ai_clients=%v, kill_ai_if_locked=%v)", opts.ForceRestoreProxy, opts.KillAIClients, opts.KillAIIfLocked)
 
 		if e.stopPower != nil {
 			e.stopPower()
@@ -420,8 +428,8 @@ func (e *Engine) ShutdownWithOptions(opts ShutdownOptions) {
 
 		// Terminate protected AI clients BEFORE disarming OS AI Guard, restoring OS proxy,
 		// or stopping TUN so they cannot leak onto a direct network connection during teardown.
-		if opts.KillAIClients {
-			killed, _ := ailock.TerminateRunningAIClients(cfgDir)
+		if opts.KillAIClients || (opts.KillAIIfLocked && e.store.Settings().AILockEnabled) {
+			killed, _ := terminateRunningAIClientsFn(cfgDir)
 			e.logf("INFO", "terminated %d protected AI client process(es) before teardown", killed)
 		}
 
@@ -570,6 +578,13 @@ func (e *Engine) InstallPrivilegedService() error {
 // normal mode through localRunner and Enhanced TUN mode through ClashFXService.
 func (e *Engine) ApplyRuntimeConfig(ctx context.Context, settings profile.AppSettings, homeDir, runtimeConfigPath string, apiPort int, secret string, forceRestart bool) error {
 	wantService := settings.EnhancedMode && supportsPrivilegedService()
+	extUI := strings.TrimSpace(e.cfg.DashboardUIDir)
+	extUIIndexExists := false
+	if extUI != "" {
+		if _, statErr := os.Stat(filepath.Join(extUI, "index.html")); statErr == nil {
+			extUIIndexExists = true
+		}
+	}
 
 	if wantService {
 		// Verify / install privileged service BEFORE stopping a healthy localRunner so
@@ -586,6 +601,7 @@ func (e *Engine) ApplyRuntimeConfig(ctx context.Context, settings profile.AppSet
 		if e.isCoreViaService() && e.isServiceCoreRunning() {
 			if !forceRestart && apiPort > 0 {
 				if err := transaction.ReloadViaREST(ctx, apiPort, secret, runtimeConfigPath); err == nil {
+					e.logf("INFO", "REST reload via ClashFXService succeeded (api_port=%d, secret_set=%v)", apiPort, secret != "")
 					return nil
 				} else {
 					e.logf("WARN", "REST reload via ClashFXService on 127.0.0.1:%d failed (%v); restarting core", apiPort, err)
@@ -595,6 +611,7 @@ func (e *Engine) ApplyRuntimeConfig(ctx context.Context, settings profile.AppSet
 			}
 		}
 		_ = e.localRunner.Stop()
+		e.logf("INFO", "starting core via ClashFXService (api_port=%d, secret_set=%v, ext_ui=%q, index_ok=%v)", apiPort, secret != "", extUI, extUIIndexExists)
 		resp, err := callService(15*time.Second, service.Request{
 			Action:     "start_core",
 			HomeDir:    homeDir,
@@ -620,6 +637,7 @@ func (e *Engine) ApplyRuntimeConfig(ctx context.Context, settings profile.AppSet
 	if e.localRunner.Status().Running {
 		if !forceRestart && apiPort > 0 {
 			if err := transaction.ReloadViaREST(ctx, apiPort, secret, runtimeConfigPath); err == nil {
+				e.logf("INFO", "REST reload on local core succeeded (api_port=%d, secret_set=%v)", apiPort, secret != "")
 				return nil
 			} else {
 				e.logf("WARN", "REST reload on local core 127.0.0.1:%d failed (%v); restarting core", apiPort, err)
@@ -628,6 +646,7 @@ func (e *Engine) ApplyRuntimeConfig(ctx context.Context, settings profile.AppSet
 			e.logf("INFO", "restarting local core instead of REST reload (external-controller or startup state changed)")
 		}
 	}
+	e.logf("INFO", "starting local core (api_port=%d, secret_set=%v, ext_ui=%q, index_ok=%v)", apiPort, secret != "", extUI, extUIIndexExists)
 	_, err := e.localRunner.StartWithOptions(homeDir, runtimeConfigPath, e.cfg.DashboardUIDir, e.logsDir, true)
 	return err
 }
@@ -646,8 +665,22 @@ func (e *Engine) setCoreViaService(v bool) {
 
 func (e *Engine) currentCoreStatus() service.Status {
 	if e.isCoreViaService() {
-		if resp, err := callService(2*time.Second, service.Request{Action: "status"}); err == nil && resp.OK && resp.Status != nil {
+		resp, err := callService(2*time.Second, service.Request{Action: "status"})
+		if err == nil && resp.OK && resp.Status != nil {
 			return *resp.Status
+		}
+		e.statusMu.Lock()
+		shouldLog := time.Since(e.lastSvcErrLogAt) >= 30*time.Second
+		if shouldLog {
+			e.lastSvcErrLogAt = time.Now()
+		}
+		e.statusMu.Unlock()
+		if shouldLog {
+			if err != nil {
+				e.logf("WARN", "ClashFXService status RPC failed: %v", err)
+			} else {
+				e.logf("WARN", "ClashFXService status RPC returned not-ok: %s", resp.Message)
+			}
 		}
 		return service.Status{Health: service.CoreHealthStopped}
 	}
@@ -826,6 +859,8 @@ func (e *Engine) postApplySync(ctx context.Context, includeRecovery bool, state 
 	e.lastCoreRunning = true
 	e.lastCoreHealth = service.CoreHealthHealthy
 	e.statusMu.Unlock()
+	e.logf("INFO", "applyAndSync ready (profile=%s, enhanced=%v, via_service=%v, mixed=%d, api=%d, dns=%d, secret_set=%v)",
+		state.ProfileName, state.Enhanced, e.isCoreViaService(), state.MixedPort, state.APIPort, state.DNSPort, state.APISecret != "")
 
 	if includeRecovery && state.APIPort > 0 && e.IsCoreRunning() {
 		e.replaySavedSelections(ctx, state.APIPort, state.APISecret, e.store.Settings().SelectedProfile)
@@ -1076,9 +1111,11 @@ func (e *Engine) backgroundMaintenanceLoop() {
 	coreSyncTicker := time.NewTicker(3 * time.Second)
 	netTicker := time.NewTicker(10 * time.Second)
 	subTicker := time.NewTicker(60 * time.Second)
+	heartbeatTicker := time.NewTicker(30 * time.Minute)
 	defer coreSyncTicker.Stop()
 	defer netTicker.Stop()
 	defer subTicker.Stop()
+	defer heartbeatTicker.Stop()
 
 	var lastAutoSubAt time.Time
 	var syncTick uint64
@@ -1089,6 +1126,8 @@ func (e *Engine) backgroundMaintenanceLoop() {
 		case <-coreSyncTicker.C:
 			syncTick++
 			e.syncFromLiveCore(context.Background(), syncTick)
+		case <-heartbeatTicker.C:
+			e.logRuntimeHeartbeat()
 		case <-netTicker.C:
 			e.statusMu.RLock()
 			prevSuspended := e.suspendedByNet
@@ -1099,6 +1138,9 @@ func (e *Engine) backgroundMaintenanceLoop() {
 			currSuspended := e.suspendedByNet
 			currCaptive := e.captivePortal
 			e.statusMu.RUnlock()
+			if currSuspended != prevSuspended {
+				e.logf("INFO", "trusted-network suspend transition: %q -> %q", prevSuspended, currSuspended)
+			}
 			if currSuspended != prevSuspended || currCaptive != prevCaptive {
 				e.notifyStateChanged()
 			}
@@ -1111,12 +1153,36 @@ func (e *Engine) backgroundMaintenanceLoop() {
 				continue
 			}
 			lastAutoSubAt = time.Now()
-			for _, sub := range e.subMgr.List() {
-				_, _ = e.refreshSubscriptionSmart(context.Background(), sub.Name)
+			subs := e.subMgr.List()
+			if len(subs) == 0 {
+				continue
+			}
+			e.logf("INFO", "auto-refreshing %d subscription(s) (interval=%ds)", len(subs), st.AutoUpdateIntervalSec)
+			for _, sub := range subs {
+				if _, err := e.refreshSubscriptionSmart(context.Background(), sub.Name); err != nil {
+					e.logf("WARN", "auto-refresh subscription %q failed: %v", sub.Name, err)
+				} else {
+					e.logf("INFO", "auto-refresh subscription %q succeeded", sub.Name)
+				}
 			}
 			_, _ = e.applyAndSync(context.Background(), false, false)
 		}
 	}
+}
+
+func (e *Engine) logRuntimeHeartbeat() {
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	rt := e.ctrl.LastState()
+	coreSt := e.currentCoreStatus()
+	guardMode := ""
+	if coreSt.AIGuard != nil {
+		guardMode = coreSt.AIGuard.Mode
+	}
+	uptimeMin := int(time.Since(e.startedAt).Minutes())
+	e.logf("INFO", "heartbeat uptime=%dm goroutines=%d heapMB=%.1f sysMB=%.1f core_running=%v health=%s restarts=%d via_service=%v api_port=%d mixed_port=%d ai_guard=%s",
+		uptimeMin, runtime.NumGoroutine(), float64(mem.HeapAlloc)/(1024*1024), float64(mem.Sys)/(1024*1024),
+		coreSt.Running, coreSt.Health, coreSt.RestartCount, e.isCoreViaService(), rt.APIPort, rt.MixedPort, guardMode)
 }
 
 func (e *Engine) syncFromLiveCore(ctx context.Context, tick uint64) {
@@ -1194,6 +1260,15 @@ func (e *Engine) syncFromLiveCore(ctx context.Context, tick uint64) {
 
 	if rt.APIPort <= 0 {
 		e.opMu.Unlock()
+		e.statusMu.Lock()
+		shouldLogZero := time.Since(e.lastZeroAPILogAt) >= 60*time.Second
+		if shouldLogZero {
+			e.lastZeroAPILogAt = time.Now()
+		}
+		e.statusMu.Unlock()
+		if shouldLogZero {
+			e.logf("WARN", "core is running (pid=%d, via_service=%v) but runtime APIPort=0; dashboard_url unavailable", coreSt.PID, e.isCoreViaService())
+		}
 		if stateTransition {
 			e.notifyStateChanged()
 		}
@@ -1545,6 +1620,7 @@ func (e *Engine) Snapshot() DaemonSnapshot {
 	if svcLogFile == "" {
 		svcLogFile = filepath.Join(logsDir, "clashfx-service-events.log")
 	}
+	appLogFile := filepath.Join(logsDir, "clashfx-app.log")
 
 	return DaemonSnapshot{
 		Version:                AppVersion,
@@ -1569,6 +1645,7 @@ func (e *Engine) Snapshot() DaemonSnapshot {
 		CoreLogFile:            coreLogFile,
 		DaemonLogFile:          daemonLogFile,
 		ServiceLogFile:         svcLogFile,
+		AppLogFile:             appLogFile,
 		ProxyGroups:            groups,
 		DefaultRuleTarget:      defTarget,
 		AILockCandidates:       cands,
@@ -3286,12 +3363,17 @@ func (e *Engine) DiagnosticInfo() string {
 	if svcLogFile == "" && logsDir != "" {
 		svcLogFile = filepath.Join(logsDir, "clashfx-service-events.log")
 	}
+	appLogFile := ""
+	if logsDir != "" {
+		appLogFile = filepath.Join(logsDir, "clashfx-app.log")
+	}
 
 	recentCoreLogs := applog.TailFile(coreLogFile, 80)
 	if len(recentCoreLogs) == 0 {
 		recentCoreLogs = coreSt.RecentLogs
 	}
 	recentDaemonLogs := applog.TailFile(daemonLogFile, 50)
+	recentAppLogs := applog.TailFile(appLogFile, 80)
 
 	var guardMode, guardBackend, guardErr string
 	var guardArmed bool
@@ -3329,8 +3411,10 @@ func (e *Engine) DiagnosticInfo() string {
 		CoreLogFile:      coreLogFile,
 		DaemonLogFile:    daemonLogFile,
 		ServiceLogFile:   svcLogFile,
+		AppLogFile:       appLogFile,
 		RecentCoreLogs:   recentCoreLogs,
 		RecentDaemonLogs: recentDaemonLogs,
+		RecentAppLogs:    recentAppLogs,
 	})
 }
 

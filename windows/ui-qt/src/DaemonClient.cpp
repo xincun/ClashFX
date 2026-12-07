@@ -1,4 +1,5 @@
 #include "DaemonClient.h"
+#include "AppLogger.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -129,7 +130,7 @@ void DaemonClient::stopReconnect(bool notifyQueued) {
     }
 }
 
-bool DaemonClient::sendQuitDaemonSync(bool forceRestoreProxy, int timeoutMs, bool killAiClients) {
+bool DaemonClient::sendQuitDaemonSync(bool forceRestoreProxy, int timeoutMs, bool killAiClients, bool killAiIfLocked) {
     stopReconnect();
     QLocalSocket sock;
     sock.connectToServer(serverName_);
@@ -142,6 +143,9 @@ bool DaemonClient::sendQuitDaemonSync(bool forceRestoreProxy, int timeoutMs, boo
     }
     if (killAiClients) {
         params.insert(QStringLiteral("kill_ai_clients"), true);
+    }
+    if (killAiIfLocked) {
+        params.insert(QStringLiteral("kill_ai_if_locked"), true);
     }
     QJsonObject frame;
     frame.insert(QStringLiteral("id"), 999999);
@@ -186,6 +190,10 @@ void DaemonClient::maybeAutoSpawnDaemon() {
     const QString appDir = QCoreApplication::applicationDirPath();
     const QString daemonExe = QDir(appDir).filePath(QStringLiteral("clashfx-daemon.exe"));
     if (!QFileInfo::exists(daemonExe)) {
+        AppLogger::instance().logThrottled(
+            QStringLiteral("daemon-exe-missing"), 30000,
+            QStringLiteral("daemon-client"), QStringLiteral("ERROR"),
+            QStringLiteral("clashfx-daemon.exe missing at %1").arg(daemonExe));
         return;
     }
     lastSpawnEpochMs_ = nowMs;
@@ -210,16 +218,37 @@ void DaemonClient::maybeAutoSpawnDaemon() {
         cpArgs->startupInfo->wShowWindow = SW_HIDE;
     });
 #endif
-    proc.startDetached();
+    qint64 spawnedPid = 0;
+    const bool started = proc.startDetached(&spawnedPid);
+    if (started) {
+        AppLogger::instance().info(
+            QStringLiteral("daemon-client"),
+            QStringLiteral("spawned clashfx-daemon.exe pid=%1 path=%2").arg(spawnedPid).arg(daemonExe));
+    } else {
+        AppLogger::instance().error(
+            QStringLiteral("daemon-client"),
+            QStringLiteral("failed to spawn clashfx-daemon.exe path=%1 err=%2").arg(daemonExe, proc.errorString()));
+    }
 }
 
 void DaemonClient::onConnected() {
     readBuffer_.clear();
+    AppLogger::instance().info(
+        QStringLiteral("daemon-client"),
+        QStringLiteral("connected to clashfx-daemon pipe=%1 queued=%2").arg(serverName_).arg(queuedCalls_.size()));
     emit connectionChanged(true);
-    call(this, QStringLiteral("subscribe"), QJsonObject(), [this](bool ok, const QJsonValue& data, const QString&, const QString&) {
+    call(this, QStringLiteral("subscribe"), QJsonObject(), [this](bool ok, const QJsonValue& data, const QString& err, const QString&) {
         if (ok && data.isObject()) {
             snapshot_ = data.toObject();
+            const QString logsDir = snapshot_.value(QStringLiteral("logs_dir")).toString();
+            if (!logsDir.isEmpty()) {
+                AppLogger::instance().reconfigureLogsDir(logsDir);
+            }
             emit stateChanged(snapshot_);
+        } else if (!ok) {
+            AppLogger::instance().warn(
+                QStringLiteral("daemon-client"),
+                QStringLiteral("subscribe RPC failed: %1").arg(err));
         }
     });
     const auto queued = queuedCalls_;
@@ -257,6 +286,12 @@ void DaemonClient::expireStaleQueuedCalls() {
 void DaemonClient::onDisconnected() {
     const auto callbacks = pending_;
     pending_.clear();
+    AppLogger::instance().warn(
+        QStringLiteral("daemon-client"),
+        QStringLiteral("disconnected from clashfx-daemon pipe=%1 pending=%2 stopping=%3")
+            .arg(serverName_)
+            .arg(callbacks.size())
+            .arg(stopping_ ? QStringLiteral("true") : QStringLiteral("false")));
     if (!stopping_) {
         for (auto it = callbacks.cbegin(); it != callbacks.cend(); ++it) {
             invokeIfAlive(it.value().hasContext, it.value().context, it.value().callback,
@@ -269,10 +304,19 @@ void DaemonClient::onDisconnected() {
     }
 }
 
-void DaemonClient::onSocketError(QLocalSocket::LocalSocketError /*socketError*/) {
+void DaemonClient::onSocketError(QLocalSocket::LocalSocketError socketError) {
     if (stopping_) {
         return;
     }
+    AppLogger::instance().logThrottled(
+        QStringLiteral("pipe-err-%1").arg(static_cast<int>(socketError)),
+        30000,
+        QStringLiteral("daemon-client"),
+        QStringLiteral("WARN"),
+        QStringLiteral("IPC socket error pipe=%1 code=%2 msg=%3")
+            .arg(serverName_)
+            .arg(static_cast<int>(socketError))
+            .arg(socket_->errorString()));
     maybeAutoSpawnDaemon();
     expireStaleQueuedCalls();
     if (!reconnectTimer_->isActive()) {
@@ -358,6 +402,10 @@ void DaemonClient::processLine(const QByteArray& line) {
     QJsonParseError parseErr;
     const QJsonDocument doc = QJsonDocument::fromJson(line, &parseErr);
     if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        AppLogger::instance().logThrottled(
+            QStringLiteral("ipc-json-err"), 15000,
+            QStringLiteral("daemon-client"), QStringLiteral("WARN"),
+            QStringLiteral("failed to parse IPC JSON frame (bytes=%1): %2").arg(line.size()).arg(parseErr.errorString()));
         return;
     }
     const QJsonObject obj = doc.object();
@@ -366,6 +414,10 @@ void DaemonClient::processLine(const QByteArray& line) {
         const QJsonValue st = obj.value(QStringLiteral("state"));
         if (st.isObject()) {
             snapshot_ = st.toObject();
+            const QString logsDir = snapshot_.value(QStringLiteral("logs_dir")).toString();
+            if (!logsDir.isEmpty()) {
+                AppLogger::instance().reconfigureLogsDir(logsDir);
+            }
             emit stateChanged(snapshot_);
         }
         return;
@@ -390,6 +442,11 @@ void DaemonClient::processLine(const QByteArray& line) {
         const PendingCall callInfo = it.value();
         pending_.erase(it);
         if (!ok && !errStr.isEmpty()) {
+            if (errCode != QLatin1String("SERVICE_INSTALL_REQUIRED")) {
+                AppLogger::instance().warn(
+                    QStringLiteral("daemon-client"),
+                    QStringLiteral("RPC %1 failed (code=%2): %3").arg(callInfo.method, errCode, errStr));
+            }
             emit rpcErrorOccurred(callInfo.method, errStr, errCode);
         }
         invokeIfAlive(callInfo.hasContext, callInfo.context, callInfo.callback, ok, data, errStr, errCode);

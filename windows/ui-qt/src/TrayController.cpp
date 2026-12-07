@@ -4,6 +4,7 @@
 #include "HotkeyManager.h"
 #include "I18n.h"
 #include "TrayIconGenerator.h"
+#include "AppLogger.h"
 
 #include <QActionGroup>
 #include <QApplication>
@@ -155,10 +156,24 @@ TrayController::TrayController(DaemonClient* client,
     hotkeys_ = new HotkeyManager(this);
     consoleWindow_ = new ConsoleWindow(client_, smokeMode_);
     netMgr_ = new QNetworkAccessManager(this);
+    launchedEpochMs_ = QDateTime::currentMSecsSinceEpoch();
     trafficReconnectTimer_ = new QTimer(this);
     trafficReconnectTimer_->setSingleShot(true);
     connect(trafficReconnectTimer_, &QTimer::timeout, this, &TrayController::syncTrafficStream);
+    if (!smokeMode_) {
+        heartbeatTimer_ = new QTimer(this);
+        heartbeatTimer_->setInterval(30 * 60 * 1000);
+        connect(heartbeatTimer_, &QTimer::timeout, this, &TrayController::logAppHeartbeat);
+        heartbeatTimer_->start();
+    }
     trayMenu_ = new QMenu();
+    connect(trayMenu_, &QMenu::triggered, this, [](QAction* act) {
+        if (!act) return;
+        const QString title = act->text().trimmed();
+        if (!title.isEmpty()) {
+            AppLogger::instance().info(QStringLiteral("tray-menu"), QStringLiteral("clicked \"%1\"").arg(title));
+        }
+    });
     trayIcon_ = new QSystemTrayIcon(TrayIconGenerator::generate(QStringLiteral("default"),
                                                                 TrayVisualState::Disconnected,
                                                                 false),
@@ -200,7 +215,7 @@ TrayController::TrayController(DaemonClient* client,
         }
         if (!daemonQuitSent_ && client_) {
             daemonQuitSent_ = true;
-            client_->sendQuitDaemonSync(forceRestoreOnQuit_, 500, killAiClientsOnQuit_);
+            client_->sendQuitDaemonSync(forceRestoreOnQuit_, 500, killAiClientsOnQuit_, killAiIfLockedOnQuit_);
         }
     });
 
@@ -248,6 +263,12 @@ bool TrayController::startSingleInstanceServer() {
 }
 
 void TrayController::handleExternalCommand(const QString& message) {
+    const QString safeMsg = (message.startsWith(QStringLiteral("URI:"), Qt::CaseInsensitive) ||
+                             message.startsWith(QStringLiteral("clash://"), Qt::CaseInsensitive) ||
+                             message.startsWith(QStringLiteral("clashfx://"), Qt::CaseInsensitive))
+                                ? QStringLiteral("URI:[REDACTED]")
+                                : message;
+    AppLogger::instance().info(QStringLiteral("tray"), QStringLiteral("handleExternalCommand: %1").arg(safeMsg));
     if (message.startsWith(QStringLiteral("URI:"), Qt::CaseInsensitive)) {
         importSchemeUri(message.mid(4).trimmed());
         return;
@@ -269,9 +290,9 @@ void TrayController::handleExternalCommand(const QString& message) {
     } else if (message == QStringLiteral("CMD:--open-settings")) {
         openSettingsDialog();
     } else if (message == QStringLiteral("CMD:--quit")) {
-        quitAll(false);
+        quitAll(false, false, true);
     } else if (message == QStringLiteral("CMD:--quit-uninstall")) {
-        quitAll(true);
+        quitAll(true, false, true);
     } else if (message.startsWith(QStringLiteral("clash://"), Qt::CaseInsensitive) ||
                message.startsWith(QStringLiteral("clashfx://"), Qt::CaseInsensitive)) {
         importSchemeUri(message);
@@ -302,6 +323,9 @@ void TrayController::onStateChanged(const QJsonObject& snapshot) {
             hk.value(QStringLiteral("toggle_system_proxy")).toString(),
             hk.value(QStringLiteral("switch_outbound_mode")).toString());
         if (!failedChords.isEmpty() && trayIcon_) {
+            AppLogger::instance().warn(
+                QStringLiteral("hotkey"),
+                QStringLiteral("failed to register hotkeys: %1").arg(failedChords.join(QStringLiteral(", "))));
             trayIcon_->showMessage(
                 QStringLiteral("ClashFX"),
                 L("全局快捷键已被其他程序占用或格式无效: ", "Global hotkey unavailable or already in use: ") +
@@ -328,6 +352,11 @@ void TrayController::onStateChanged(const QJsonObject& snapshot) {
             if (sig != lastAlertSig_) {
                 lastAlertSig_ = sig;
                 wasInCoreAlert_ = true;
+                AppLogger::instance().error(
+                    QStringLiteral("tray"),
+                    QStringLiteral("core outage alert posted (health=%1, guardMode=%2, aiLocked=%3)")
+                        .arg(health, guardMode)
+                        .arg(aiLocked ? 1 : 0));
                 const QString msg = aiLocked
                     ? L("代理内核异常中断，AI 防漏网护栏已自动阻断 AI 工具直连（防止暴露真实 IP）。请右键托盘点击「立即重启代理内核」或查看日志。",
                         "Proxy core stopped unexpectedly. AI Leak Guard is blocking direct AI traffic to prevent real IP exposure. Click Restart Core in the tray menu.")
@@ -350,11 +379,13 @@ void TrayController::onStateChanged(const QJsonObject& snapshot) {
 
 void TrayController::onTrayActivated(QSystemTrayIcon::ActivationReason reason) {
     if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+        AppLogger::instance().info(QStringLiteral("tray"), QStringLiteral("tray icon activated reason=%1").arg(static_cast<int>(reason)));
         openConsole();
     }
 }
 
 void TrayController::onOpenMainWindowHotkey() {
+    AppLogger::instance().info(QStringLiteral("hotkey"), QStringLiteral("triggered openMainWindow"));
     if (consoleWindow_) {
         consoleWindow_->presentWindow();
     }
@@ -362,6 +393,7 @@ void TrayController::onOpenMainWindowHotkey() {
 
 void TrayController::onToggleSystemProxyHotkey() {
     if (!client_ || snapshot_.isEmpty()) return;
+    AppLogger::instance().info(QStringLiteral("hotkey"), QStringLiteral("triggered toggleSystemProxy"));
     const QJsonObject settings = snapshot_.value(QStringLiteral("settings")).toObject();
     if (settings.value(QStringLiteral("claudeProxyLockEnabled")).toBool(false)) {
         trayIcon_->showMessage(QStringLiteral("ClashFX"),
@@ -381,6 +413,7 @@ void TrayController::onToggleSystemProxyHotkey() {
 
 void TrayController::onSwitchModeHotkey() {
     if (!client_ || snapshot_.isEmpty()) return;
+    AppLogger::instance().info(QStringLiteral("hotkey"), QStringLiteral("triggered switchOutboundMode"));
     const QJsonObject settings = snapshot_.value(QStringLiteral("settings")).toObject();
     if (settings.value(QStringLiteral("claudeProxyLockEnabled")).toBool(false)) {
         trayIcon_->showMessage(QStringLiteral("ClashFX"),
@@ -1399,20 +1432,51 @@ void TrayController::requestInteractiveQuit() {
             return;
         }
         if (box.clickedButton() == closeAiBtn) {
+            AppLogger::instance().info(QStringLiteral("app"), QStringLiteral("AI lock quit prompt -> Close AI Tools & Quit (detected=%1)").arg(names.size()));
             quitAll(false, true);
         } else if (box.clickedButton() == quitOnlyBtn) {
+            AppLogger::instance().info(QStringLiteral("app"), QStringLiteral("AI lock quit prompt -> Quit Only (detected=%1)").arg(names.size()));
             quitAll(false, false);
+        } else {
+            AppLogger::instance().info(QStringLiteral("app"), QStringLiteral("AI lock quit prompt -> Cancel"));
         }
     });
 }
 
-void TrayController::quitAll(bool forceRestoreProxy, bool killAiClients) {
+void TrayController::logAppHeartbeat() {
+    const qint64 uptimeMin = qMax<qint64>(0, (QDateTime::currentMSecsSinceEpoch() - launchedEpochMs_) / 60000);
+    const double memMB = AppLogger::processMemoryMB();
+    const bool coreRunning = snapshot_.value(QStringLiteral("core_running")).toBool(false);
+    const int apiPort = snapshot_.value(QStringLiteral("runtime")).toObject().value(QStringLiteral("api_port")).toInt();
+    const QString consoleSummary = consoleWindow_ ? consoleWindow_->diagnosticSummary() : QStringLiteral("none");
+    AppLogger::instance().info(
+        QStringLiteral("heartbeat"),
+        QStringLiteral("uptime=%1m memMB=%2 daemonConnected=%3 coreRunning=%4 apiPort=%5 console=(%6)")
+            .arg(uptimeMin)
+            .arg(QString::number(memMB, 'f', 1))
+            .arg(connected_ ? QStringLiteral("true") : QStringLiteral("false"))
+            .arg(coreRunning ? QStringLiteral("true") : QStringLiteral("false"))
+            .arg(apiPort)
+            .arg(consoleSummary));
+}
+
+void TrayController::quitAll(bool forceRestoreProxy, bool killAiClients, bool killAiIfLocked) {
+    AppLogger::instance().info(
+        QStringLiteral("app"),
+        QStringLiteral("quitAll forceRestore=%1 killAi=%2 killAiIfLocked=%3 connected=%4")
+            .arg(forceRestoreProxy ? 1 : 0)
+            .arg(killAiClients ? 1 : 0)
+            .arg(killAiIfLocked ? 1 : 0)
+            .arg((client_ && client_->isConnected()) ? 1 : 0));
     stopTrafficStream(false);
     if (forceRestoreProxy) {
         forceRestoreOnQuit_ = true;
     }
     if (killAiClients) {
         killAiClientsOnQuit_ = true;
+    }
+    if (killAiIfLocked) {
+        killAiIfLockedOnQuit_ = true;
     }
     if (consoleWindow_) {
         consoleWindow_->setAllowClose(true);
@@ -1428,6 +1492,9 @@ void TrayController::quitAll(bool forceRestoreProxy, bool killAiClients) {
         if (killAiClientsOnQuit_) {
             params.insert(QStringLiteral("kill_ai_clients"), true);
         }
+        if (killAiIfLockedOnQuit_) {
+            params.insert(QStringLiteral("kill_ai_if_locked"), true);
+        }
         client_->call(QStringLiteral("quit_daemon"), params, [](bool, const QJsonValue&, const QString&, const QString&) {
             QTimer::singleShot(120, qApp, &QCoreApplication::quit);
         });
@@ -1435,7 +1502,7 @@ void TrayController::quitAll(bool forceRestoreProxy, bool killAiClients) {
     } else {
         if (client_) {
             daemonQuitSent_ = true;
-            client_->sendQuitDaemonSync(forceRestoreOnQuit_, 500, killAiClientsOnQuit_);
+            client_->sendQuitDaemonSync(forceRestoreOnQuit_, 500, killAiClientsOnQuit_, killAiIfLockedOnQuit_);
         }
         QCoreApplication::quit();
     }

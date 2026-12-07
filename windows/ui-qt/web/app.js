@@ -7,11 +7,13 @@ import {
   native,
   postNative,
   rpc,
+  sanitizeLogText,
   showToast,
   store,
   subscribe,
   t,
   toggleLanguage,
+  appLog,
 } from './bridge.js';
 import { renderRulesPage, renderSubscriptionsPage, setRulesSubTab } from './pages-core.js';
 import {
@@ -56,6 +58,63 @@ let startupUpdateTimer = null;
 let coreUpgradeInFlight = false;
 let dockSysBusy = false;
 let dockTunBusy = false;
+let consoleLoadStartedAt = 0;
+let consoleLoadCompletedAt = 0;
+let consoleLoadWatchdog = null;
+let consoleLastIframeEvent = '';
+let consoleLastIframeEventAt = 0;
+let consoleLastStandbyReason = '';
+
+function rectSummary(el) {
+  if (!el) return 'null';
+  const r = el.getBoundingClientRect();
+  return `${Math.round(r.width)}x${Math.round(r.height)}@${Math.round(r.left)},${Math.round(r.top)}`;
+}
+
+function describeConsoleDomState() {
+  const snap = store.snapshot || {};
+  const runtime = snap.runtime || {};
+  return {
+    page: store.page,
+    connected: store.connected,
+    coreRunning: Boolean(snap.core_running),
+    coreHealth: snap.core_health || '',
+    apiPort: runtime.api_port || 0,
+    visibility: document.visibilityState || '',
+    viewport: `${window.innerWidth}x${window.innerHeight}`,
+    hostHidden: Boolean(consoleHost?.hidden),
+    hostInactive: Boolean(consoleHost?.classList.contains('is-inactive')),
+    hostRect: rectSummary(consoleHost),
+    standbyHidden: Boolean(consoleStandby?.hidden),
+    frameHidden: Boolean(consoleFrame?.hidden),
+    frameRect: rectSummary(consoleFrame),
+    frameSrc: sanitizeLogText(consoleFrame?.getAttribute('src') || ''),
+    iframeLoadDone: consoleLoadCompletedAt > 0 && consoleLoadCompletedAt >= consoleLoadStartedAt,
+    iframeLoadElapsedMs: consoleLoadStartedAt > 0 ? Date.now() - consoleLoadStartedAt : -1,
+    lastIframeEvent: consoleLastIframeEvent,
+    lastIframeEventAgeMs: consoleLastIframeEventAt > 0 ? Date.now() - consoleLastIframeEventAt : -1,
+  };
+}
+
+function clearConsoleLoadWatchdog() {
+  if (consoleLoadWatchdog) {
+    clearTimeout(consoleLoadWatchdog);
+    consoleLoadWatchdog = null;
+  }
+}
+
+function requestIframeDomProbe(stage) {
+  if (!consoleFrame || !consoleFrame.contentWindow || consoleFrame.hidden) return;
+  const baseUrl = store.snapshot?.dashboard_url || '';
+  if (!baseUrl) return;
+  let targetOrigin = '*';
+  try {
+    targetOrigin = new URL(baseUrl).origin;
+  } catch (_) {}
+  try {
+    consoleFrame.contentWindow.postMessage({ type: 'clashfx_probe_iframe', stage }, targetOrigin);
+  } catch (_) {}
+}
 
 function ensureSidebarNavBuilt(navEl) {
   if (!navEl || sidebarNavBuilt) return;
@@ -204,6 +263,7 @@ function computePageRenderSignature() {
         snap.core_log_file || '',
         snap.daemon_log_file || '',
         snap.service_log_file || '',
+        snap.app_log_file || '',
         snap.core_health || '',
         snap.core_restart_count || 0,
         snap.ai_guard || null,
@@ -237,7 +297,12 @@ function isUserTypingInPage() {
 
 function go(pageIdx, subTab = -1, diagNode = '') {
   cancelHotkeyRecording();
+  const prevPage = store.page;
   store.page = Math.max(0, Math.min(6, Number(pageIdx) || 0));
+  if (prevPage !== store.page || subTab >= 0) {
+    const pageDef = PAGES[store.page];
+    appLog('INFO', 'app-nav', `navigate page=${store.page}(${pageDef ? pageDef.en : ''}) subTab=${subTab}`);
+  }
   if (store.page === 2 && subTab >= 0) setRulesSubTab(subTab);
   if (store.page === 5) setDiagSubTab(subTab >= 0 ? subTab : 0, diagNode);
   postNative({ type: 'nav_sync', page: store.page, subTab });
@@ -564,6 +629,19 @@ function syncConsoleHost(forceReload = false) {
   }
 
   if (!store.connected || !snap.core_running || !snap.dashboard_url) {
+    clearConsoleLoadWatchdog();
+    const standbyReason = !store.connected
+      ? 'daemon_disconnected'
+      : !snap.core_running
+        ? `core_not_running(health=${snap.core_health || ''})`
+        : `missing_dashboard_url(api_port=${runtime.api_port || 0})`;
+    if (standbyReason !== consoleLastStandbyReason) {
+      consoleLastStandbyReason = standbyReason;
+      appLog('INFO', 'console', `showing standby view: ${standbyReason}`, {
+        lastError: snap.last_error || '',
+        apiPort: runtime.api_port || 0,
+      });
+    }
     if (!snap.core_running) loadedConsoleKey = '';
     if (consoleFrame) consoleFrame.hidden = true;
     if (consoleStandby) {
@@ -643,6 +721,13 @@ function syncConsoleHost(forceReload = false) {
     return;
   }
 
+  if (consoleLastStandbyReason) {
+    appLog('INFO', 'console', `leaving standby view (prev=${consoleLastStandbyReason}) -> showing console iframe`, {
+      apiPort: runtime.api_port || 0,
+      coreHealth: snap.core_health || '',
+    });
+    consoleLastStandbyReason = '';
+  }
   if (consoleStandby) consoleStandby.hidden = true;
   if (consoleFrame) consoleFrame.hidden = false;
 
@@ -664,8 +749,34 @@ function syncConsoleHost(forceReload = false) {
       const sep = nextBase.includes('?') ? '&' : '?';
       urlWithMeta = `${nextBase}${sep}${metaQuery}`;
     }
+    const keyChanged = loadedConsoleKey !== nextKey;
     loadedConsoleKey = nextKey;
+    consoleLoadStartedAt = Date.now();
+    consoleLoadCompletedAt = 0;
+    consoleLastIframeEvent = '';
+    consoleLastIframeEventAt = 0;
+    clearConsoleLoadWatchdog();
+    const loadEpoch = consoleLoadStartedAt;
+    appLog('INFO', 'console', `loading console iframe (forceReload=${forceReload}, keyChanged=${keyChanged})`, {
+      url: sanitizeLogText(urlWithMeta),
+      apiPort: runtime.api_port || 0,
+      coreVersion: snap.core_version || '',
+      hostRect: rectSummary(consoleHost),
+      frameRect: rectSummary(consoleFrame),
+    });
     if (consoleFrame) consoleFrame.src = urlWithMeta;
+    if (!store.smokeMode && !window.__CLASHFX_SMOKE__) {
+      consoleLoadWatchdog = setTimeout(() => {
+        consoleLoadWatchdog = null;
+        if (consoleLoadStartedAt !== loadEpoch || store.page !== 0) return;
+        const gotLoad = consoleLoadCompletedAt >= loadEpoch;
+        const gotIframeSignal = consoleLastIframeEventAt >= loadEpoch;
+        if (!gotLoad || !gotIframeSignal) {
+          appLog('ERROR', 'console', `console iframe load/boot timeout after 8000ms (gotLoad=${gotLoad}, gotIframeSignal=${gotIframeSignal})`, describeConsoleDomState());
+          void native('probe_console_health', { reason: 'iframe_load_timeout' }, { timeoutMs: 8000 });
+        }
+      }, 8000);
+    }
   } else {
     postSyncToConsoleFrame();
   }
@@ -730,6 +841,9 @@ function wireWindowControls() {
   document.getElementById('btn-lang-toggle')?.addEventListener('click', () => toggleLanguage());
 
   document.getElementById('btn-reload-panel')?.addEventListener('click', () => {
+    appLog('INFO', 'app-action', 'clicked reload console panel', describeConsoleDomState());
+    requestIframeDomProbe('before_user_reload');
+    void native('probe_console_health', { reason: 'user_reload_panel' }, { timeoutMs: 8000 });
     syncConsoleHost(true);
     showToast(t('已刷新控制台面板', 'Reloaded MetaCubeXD console'), 'ok');
   });
@@ -740,15 +854,41 @@ function wireWindowControls() {
   });
 
   consoleFrame?.addEventListener('load', () => {
+    consoleLoadCompletedAt = Date.now();
+    const elapsedMs = consoleLoadStartedAt > 0 ? consoleLoadCompletedAt - consoleLoadStartedAt : -1;
+    appLog('INFO', 'console', `console iframe load event fired (${elapsedMs}ms)`, {
+      frameRect: rectSummary(consoleFrame),
+      frameSrc: sanitizeLogText(consoleFrame?.getAttribute('src') || ''),
+    });
     postSyncToConsoleFrame();
   });
 
   const inFlightIframeRpc = {};
   window.addEventListener('message', (ev) => {
     const d = ev.data;
-    if (!d || d.type !== 'clashfx_iframe_rpc') return;
+    if (!d || typeof d !== 'object') return;
     if (!consoleFrame || ev.source !== consoleFrame.contentWindow) return;
     if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(String(ev.origin || ''))) return;
+
+    if (d.type === 'clashfx_iframe_log') {
+      const eventName = String(d.event || 'event');
+      consoleLastIframeEvent = eventName;
+      consoleLastIframeEventAt = Date.now();
+      if (eventName === 'iframe_dom_ready') {
+        clearConsoleLoadWatchdog();
+      }
+      appLog(d.level || 'INFO', 'console-iframe', eventName, {
+        readyState: d.readyState || '',
+        href: sanitizeLogText(d.href || ''),
+        ...(d.detail && typeof d.detail === 'object' ? d.detail : {}),
+      });
+      if (eventName === 'iframe_blank_check' && d.detail?.stage === 'check_5s') {
+        void native('probe_console_health', { reason: 'iframe_blank_5s' }, { timeoutMs: 8000 });
+      }
+      return;
+    }
+
+    if (d.type !== 'clashfx_iframe_rpc') return;
 
     const method = String(d.method || '');
     const replyOrigin = ev.origin;
@@ -878,6 +1018,7 @@ function wireWindowControls() {
   window.addEventListener('blur', () => cancelHotkeyRecording());
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) cancelHotkeyRecording();
+    appLog('INFO', 'app-web', `visibilitychange -> ${document.visibilityState}`, describeConsoleDomState());
   });
 }
 
@@ -961,8 +1102,36 @@ function wireIconsAndBootstrap() {
     }
   });
 
+  window.__clashfxHealthProbe = (reason = 'native') => {
+    if (store.page === 0) {
+      requestIframeDomProbe(`native_${reason}`);
+    }
+    return describeConsoleDomState();
+  };
+
   window.addEventListener('error', (e) => {
+    const tgt = e?.target;
+    if (tgt && tgt !== window && (tgt.tagName === 'SCRIPT' || tgt.tagName === 'LINK' || tgt.tagName === 'IMG')) {
+      appLog('ERROR', 'app-web', `resource load error <${tgt.tagName}>`, {
+        url: sanitizeLogText(tgt.src || tgt.href || ''),
+      });
+      return;
+    }
     console.error('ClashFX UI Error:', e.message);
+    appLog('ERROR', 'app-web', `window.error: ${e.message || 'unknown'}`, {
+      filename: sanitizeLogText(e.filename || ''),
+      lineno: e.lineno || 0,
+      colno: e.colno || 0,
+      stack: e.error?.stack ? String(e.error.stack).slice(0, 400) : '',
+    });
+  }, true);
+
+  window.addEventListener('unhandledrejection', (e) => {
+    const reason = e?.reason;
+    const msg = reason?.message ? String(reason.message) : String(reason || 'unhandled rejection');
+    appLog('ERROR', 'app-web', `unhandledrejection: ${msg}`, {
+      stack: reason?.stack ? String(reason.stack).slice(0, 400) : '',
+    });
   });
 
   postNative({ type: 'ui_ready' });

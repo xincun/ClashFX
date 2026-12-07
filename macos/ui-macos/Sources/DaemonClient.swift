@@ -137,7 +137,12 @@ final class DaemonClient {
     }
 
     @discardableResult
-    func sendQuitDaemonSync(forceRestoreProxy: Bool = false, killAiClients: Bool = false, timeoutSeconds: Int = 2) -> Bool {
+    func sendQuitDaemonSync(
+        forceRestoreProxy: Bool = false,
+        killAiClients: Bool = false,
+        killAiIfLocked: Bool = false,
+        timeoutSeconds: Int = 2
+    ) -> Bool {
         stopReconnect()
         var params: [String: Any] = [:]
         if forceRestoreProxy {
@@ -145,6 +150,9 @@ final class DaemonClient {
         }
         if killAiClients {
             params["kill_ai_clients"] = true
+        }
+        if killAiIfLocked {
+            params["kill_ai_if_locked"] = true
         }
         let res = performBlockingRPC(method: "quit_daemon", params: params, timeoutSeconds: timeoutSeconds)
         return res.ok
@@ -234,6 +242,13 @@ final class DaemonClient {
             candidates.append(execURL.deletingLastPathComponent().appendingPathComponent("clashfx-daemon").path)
         }
         guard let daemonPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            AppLogger.shared.logThrottled(
+                key: "daemon-missing",
+                interval: 30,
+                component: "daemon-client",
+                level: "ERROR",
+                "clashfx-daemon binary not found in candidates: \(candidates.joined(separator: ", "))"
+            )
             return
         }
 
@@ -279,14 +294,24 @@ final class DaemonClient {
                 _ = try? logHandle?.seekToEnd()
                 proc.standardOutput = logHandle ?? FileHandle.nullDevice
                 proc.standardError = logHandle ?? FileHandle.nullDevice
-                try? proc.run()
+                do {
+                    try proc.run()
+                    AppLogger.shared.info("daemon-client", "spawned clashfx-daemon pid=\(proc.processIdentifier) path=\(daemonPath)")
+                } catch {
+                    AppLogger.shared.error("daemon-client", "failed to spawn clashfx-daemon (\(daemonPath)): \(error.localizedDescription)")
+                }
                 try? logHandle?.close()
                 return
             }
         }
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
-        try? proc.run()
+        do {
+            try proc.run()
+            AppLogger.shared.info("daemon-client", "spawned clashfx-daemon (no stdio log) pid=\(proc.processIdentifier) path=\(daemonPath)")
+        } catch {
+            AppLogger.shared.error("daemon-client", "failed to spawn clashfx-daemon (\(daemonPath)): \(error.localizedDescription)")
+        }
     }
 
     private func writeAll(fd: Int32, data: Data) -> Bool {
@@ -325,6 +350,13 @@ final class DaemonClient {
             }
         }
         guard fd >= 0 else {
+            AppLogger.shared.logThrottled(
+                key: "rpc-dial-\(method)",
+                interval: 15,
+                component: "daemon-client",
+                level: "WARN",
+                "RPC \(method) failed: not connected to clashfx-daemon (sock=\(resolvedSocketPath()))"
+            )
             return (false, nil, "Not connected to clashfx-daemon", "")
         }
         defer { Darwin.close(fd) }
@@ -336,10 +368,12 @@ final class DaemonClient {
         ]
         guard JSONSerialization.isValidJSONObject(reqObj),
               var payload = try? JSONSerialization.data(withJSONObject: reqObj, options: []) else {
+            AppLogger.shared.error("daemon-client", "RPC \(method) failed to serialize request")
             return (false, nil, "Failed to serialize RPC request", "")
         }
         payload.append(0x0A)
         guard writeAll(fd: fd, data: payload) else {
+            AppLogger.shared.warn("daemon-client", "RPC \(method) write failed: \(String(cString: strerror(errno)))")
             return (false, nil, "Failed to send RPC request to clashfx-daemon", "")
         }
 
@@ -350,7 +384,9 @@ final class DaemonClient {
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n < 0 {
                 if errno == EINTR { continue }
-                return (false, nil, "RPC read error: \(String(cString: strerror(errno)))", "")
+                let errMsg = String(cString: strerror(errno))
+                AppLogger.shared.warn("daemon-client", "RPC \(method) read error (timeout=\(timeoutSeconds)s): \(errMsg)")
+                return (false, nil, "RPC read error: \(errMsg)", "")
             }
             if n == 0 {
                 break
@@ -367,6 +403,7 @@ final class DaemonClient {
         guard !lineBuf.isEmpty,
               let jsonObj = try? JSONSerialization.jsonObject(with: lineBuf, options: []) as? [String: Any]
         else {
+            AppLogger.shared.warn("daemon-client", "RPC \(method) invalid/empty response (bytes=\(lineBuf.count))")
             return (false, nil, "Invalid or empty response from clashfx-daemon", "")
         }
 
@@ -374,6 +411,9 @@ final class DaemonClient {
         let data = jsonObj["data"]
         let error = (jsonObj["error"] as? String) ?? ""
         let errorCode = (jsonObj["error_code"] as? String) ?? ""
+        if !ok && errorCode != "SERVICE_INSTALL_REQUIRED" {
+            AppLogger.shared.warn("daemon-client", "RPC \(method) returned error (code=\(errorCode)): \(error)")
+        }
         return (ok, data, error, errorCode)
     }
 
@@ -384,6 +424,7 @@ final class DaemonClient {
         stateLock.unlock()
 
         if changed {
+            AppLogger.shared.info("daemon-client", "connection state changed -> connected=\(value) sock=\(resolvedSocketPath())")
             DispatchQueue.main.async { [weak self] in
                 self?.onConnectionChanged?(value)
             }
@@ -400,6 +441,13 @@ final class DaemonClient {
             let fd = dialSocket(receiveTimeoutSec: 0)
             if fd < 0 {
                 setConnected(false)
+                AppLogger.shared.logThrottled(
+                    key: "sub-dial-fail",
+                    interval: 30,
+                    component: "daemon-client",
+                    level: "WARN",
+                    "subscribe dial failed (sock=\(resolvedSocketPath()), errno=\(errno): \(String(cString: strerror(errno))))"
+                )
                 spawnDaemonIfNeeded()
                 Thread.sleep(forTimeInterval: 0.75)
                 continue
@@ -417,7 +465,10 @@ final class DaemonClient {
             let subReq = "{\"id\":1,\"method\":\"subscribe\"}\n"
             if let data = subReq.data(using: .utf8), writeAll(fd: fd, data: data) {
                 setConnected(true)
-                readSubscribeStream(fd: fd)
+                let endReason = readSubscribeStream(fd: fd)
+                AppLogger.shared.warn("daemon-client", "subscribe stream ended (\(endReason))")
+            } else {
+                AppLogger.shared.warn("daemon-client", "subscribe request write failed (errno=\(errno): \(String(cString: strerror(errno))))")
             }
 
             stateLock.lock()
@@ -434,7 +485,7 @@ final class DaemonClient {
         }
     }
 
-    private func readSubscribeStream(fd: Int32) {
+    private func readSubscribeStream(fd: Int32) -> String {
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 32768)
         var scanOffset = 0
@@ -442,10 +493,10 @@ final class DaemonClient {
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n < 0 {
                 if errno == EINTR { continue }
-                return
+                return "read error errno=\(errno) (\(String(cString: strerror(errno))))"
             }
             if n == 0 {
-                return
+                return "EOF"
             }
             buffer.append(contentsOf: chunk[0..<n])
             var lineStart = buffer.startIndex
@@ -482,6 +533,9 @@ final class DaemonClient {
         }
 
         guard let snapshotDict = nextState else { return }
+        if let logsDir = snapshotDict["logs_dir"] as? String, !logsDir.isEmpty {
+            AppLogger.shared.reconfigure(logsDir: logsDir)
+        }
         stateLock.lock()
         latestSnapshot = snapshotDict
         stateLock.unlock()

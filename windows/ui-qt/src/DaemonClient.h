@@ -33,7 +33,7 @@ public:
 
     void start();
     void stopReconnect(bool notifyQueued = false);
-    bool sendQuitDaemonSync(bool forceRestoreProxy = false, int timeoutMs = 600, bool killAiClients = false);
+    bool sendQuitDaemonSync(bool forceRestoreProxy = false, int timeoutMs = 600, bool killAiClients = false, bool killAiIfLocked = false);
 
     bool isConnected() const;
     QJsonObject snapshot() const { return snapshot_; }

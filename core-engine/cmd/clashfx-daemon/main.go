@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/clashfx/core-engine/internal/ailock"
 	"github.com/clashfx/core-engine/internal/daemon"
 )
 
@@ -106,7 +107,10 @@ func main() {
 func runUninstallCleanup(endpoint, dataDir string) {
 	if conn, err := daemon.DialIPC(endpoint); err == nil {
 		_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
-		params, _ := json.Marshal(map[string]bool{"force_restore_proxy": true})
+		params, _ := json.Marshal(map[string]bool{
+			"force_restore_proxy": true,
+			"kill_ai_if_locked":   true,
+		})
 		req, _ := json.Marshal(daemon.RPCRequest{
 			ID:     1,
 			Method: "quit_daemon",
@@ -117,8 +121,8 @@ func runUninstallCleanup(endpoint, dataDir string) {
 		_, _ = bufio.NewReader(conn).ReadBytes('\n')
 		_ = conn.Close()
 
-		// Wait for the running daemon to finish graceful teardown (AI Guard disarm,
-		// sysproxy restore, core stop) rather than racing with CleanupUninstallState.
+		// Wait for the running daemon to finish graceful teardown (AI client termination,
+		// AI Guard disarm, sysproxy restore, core stop) rather than racing with CleanupUninstallState.
 		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
 			probe, dialErr := daemon.DialIPC(endpoint)
@@ -128,6 +132,10 @@ func runUninstallCleanup(endpoint, dataDir string) {
 			_ = probe.Close()
 			time.Sleep(150 * time.Millisecond)
 		}
+	} else {
+		_, _, _ = ailock.TerminateRunningAIClientsIfEnabled(ailock.AILockDetectOptions{
+			ExplicitDataDir: dataDir,
+		})
 	}
 	if err := daemon.CleanupUninstallState(dataDir); err != nil {
 		fmt.Fprintf(os.Stderr, "[clashfx-daemon] uninstall cleanup warning: %v\n", err)

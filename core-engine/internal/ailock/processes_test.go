@@ -106,3 +106,179 @@ func TestTerminatePIDsIsolatedSubprocess(t *testing.T) {
 		t.Fatal("timed out waiting for terminated subprocess to exit")
 	}
 }
+
+func TestDetectAILockStateAndReadOnlyRuleset(t *testing.T) {
+	// 1. Empty dir -> disabled
+	emptyDir := t.TempDir()
+	enabled, dirs := DetectAILockState(AILockDetectOptions{
+		ExplicitDataDir: emptyDir,
+		GoOS:            "darwin",
+	})
+	if enabled || len(dirs) != 0 {
+		t.Fatalf("empty dir: got enabled=%v dirs=%v, want false []", enabled, dirs)
+	}
+
+	// 2. settings.json with claudeProxyLockEnabled=false -> disabled
+	offDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(offDir, "settings.json"), []byte(`{"claudeProxyLockEnabled":false}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	enabled, dirs = DetectAILockState(AILockDetectOptions{
+		ExplicitDataDir: offDir,
+		GoOS:            "darwin",
+	})
+	if enabled || len(dirs) != 0 {
+		t.Fatalf("disabled settings: got enabled=%v dirs=%v, want false []", enabled, dirs)
+	}
+
+	// 3. settings.json with claudeProxyLockEnabled=true + custom_config_dir + read-only fallback ruleset lookup
+	onDir := t.TempDir()
+	customCfg := t.TempDir()
+	fallbackDir := filepath.Join(customCfg, profile.FallbackRulesetDirName)
+	if err := os.MkdirAll(fallbackDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(fallbackDir, profile.AILockRuleProviderName+".list"),
+		[]byte("PROCESS-NAME,MyCustomAITool\n"),
+		0600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	settingsJSON := `{"claudeProxyLockEnabled":true,"claudeProxyLockTarget":"US-1","custom_config_dir":"` + filepath.ToSlash(customCfg) + `"}`
+	if err := os.WriteFile(filepath.Join(onDir, "settings.json"), []byte(settingsJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	enabled, dirs = DetectAILockState(AILockDetectOptions{
+		ExplicitDataDir: onDir,
+		GoOS:            "darwin",
+	})
+	if !enabled || len(dirs) != 1 || filepath.Clean(dirs[0]) != filepath.Clean(customCfg) {
+		t.Fatalf("enabled settings with custom dir: got enabled=%v dirs=%v, want true [%s]", enabled, dirs, customCfg)
+	}
+
+	matcher := CompileProcessMatchersForDirs(dirs, "darwin")
+	if !matcher.Matches(ProcessEntry{PID: 500, Name: "MyCustomAITool", ExePath: "/usr/local/bin/MyCustomAITool"}) {
+		t.Fatal("expected custom rule from fallback clashfx-rulesets/clashfx-ai-lock.list to match")
+	}
+	// Read-only lookup must NEVER create a ruleset/ directory inside user config dir.
+	if _, err := os.Stat(filepath.Join(customCfg, profile.RulesetDirName)); !os.IsNotExist(err) {
+		t.Fatalf("expected read-only CompileProcessMatchersForDirs not to create ruleset/, stat err=%v", err)
+	}
+
+	// 4. Persisted service ai-guard-state.json enabled=true triggers detection even when settings.json is absent.
+	svcDataDir := t.TempDir()
+	svcCfgDir := t.TempDir()
+	guardJSON := `{"enabled":true,"config_dir":"` + filepath.ToSlash(svcCfgDir) + `"}`
+	if err := os.WriteFile(filepath.Join(svcDataDir, "ai-guard-state.json"), []byte(guardJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	enabled, dirs = DetectAILockState(AILockDetectOptions{
+		ExplicitDataDir: emptyDir,
+		ServiceDataDir:  svcDataDir,
+		GoOS:            "darwin",
+	})
+	if !enabled || len(dirs) != 1 || filepath.Clean(dirs[0]) != filepath.Clean(svcCfgDir) {
+		t.Fatalf("service ai-guard-state enabled: got enabled=%v dirs=%v, want true [%s]", enabled, dirs, svcCfgDir)
+	}
+
+	// 5. Multi-user home scanning for both darwin and windows layouts
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+	macCfgB := filepath.Join(homeB, ".config", "clashfx")
+	if err := os.MkdirAll(macCfgB, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(macCfgB, "settings.json"), []byte(`{"claudeProxyLockEnabled":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	enabled, dirs = DetectAILockState(AILockDetectOptions{
+		UserHomes: []string{homeA, homeB},
+		GoOS:      "darwin",
+	})
+	if !enabled || len(dirs) != 1 || filepath.Clean(dirs[0]) != filepath.Clean(macCfgB) {
+		t.Fatalf("darwin UserHomes scan: got enabled=%v dirs=%v, want true [%s]", enabled, dirs, macCfgB)
+	}
+
+	winCfgA := filepath.Join(homeA, "AppData", "Roaming", "ClashFX")
+	if err := os.MkdirAll(winCfgA, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(winCfgA, "settings.json"), []byte(`{"claudeProxyLockEnabled":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	enabled, dirs = DetectAILockState(AILockDetectOptions{
+		UserHomes: []string{homeA, homeB},
+		GoOS:      "windows",
+	})
+	if !enabled || len(dirs) != 1 || filepath.Clean(dirs[0]) != filepath.Clean(winCfgA) {
+		t.Fatalf("windows UserHomes scan: got enabled=%v dirs=%v, want true [%s]", enabled, dirs, winCfgA)
+	}
+}
+
+func TestTerminateRunningAIClientsIfEnabledHooked(t *testing.T) {
+	origList := listOSProcessesFn
+	origKill := terminatePIDsFn
+	t.Cleanup(func() {
+		listOSProcessesFn = origList
+		terminatePIDsFn = origKill
+	})
+
+	listCalls := 0
+	var killedPIDs []int
+	listOSProcessesFn = func() ([]ProcessEntry, error) {
+		listCalls++
+		if listCalls == 1 {
+			return []ProcessEntry{
+				{PID: 100, Name: "clashfx-daemon", ExePath: "/Applications/ClashFX.app/Contents/MacOS/clashfx-daemon"},
+				{PID: 201, Name: "claude", ExePath: "/Users/alice/.local/bin/claude"},
+				{PID: 202, Name: "CustomReinstallAI", ExePath: "/opt/bin/CustomReinstallAI"},
+				{PID: 203, Name: "Safari", ExePath: "/Applications/Safari.app/Contents/MacOS/Safari"},
+			}, nil
+		}
+		// Second pass simulates an Electron helper respawned mid-teardown.
+		return []ProcessEntry{
+			{PID: 204, Name: "codex-app-server", ExePath: "/usr/local/bin/codex-app-server"},
+			{PID: 203, Name: "Safari", ExePath: "/Applications/Safari.app/Contents/MacOS/Safari"},
+		}, nil
+	}
+	terminatePIDsFn = func(pids []int) int {
+		killedPIDs = append(killedPIDs, pids...)
+		return len(pids)
+	}
+
+	// Case 1: AI Lock disabled -> must not enumerate or kill anything.
+	offDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(offDir, "settings.json"), []byte(`{"claudeProxyLockEnabled":false}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	enabled, killed, err := TerminateRunningAIClientsIfEnabled(AILockDetectOptions{
+		ExplicitDataDir: offDir,
+	})
+	if err != nil || enabled || killed != 0 || listCalls != 0 || len(killedPIDs) != 0 {
+		t.Fatalf("disabled case: enabled=%v killed=%d err=%v listCalls=%d killedPIDs=%v", enabled, killed, err, listCalls, killedPIDs)
+	}
+
+	// Case 2: AI Lock enabled with custom clashfx-ai-lock.list -> kills matched PIDs + 2nd reap pass, skips ClashFX & Safari.
+	onDir := t.TempDir()
+	rulesetDir := filepath.Join(onDir, profile.RulesetDirName)
+	if err := os.MkdirAll(rulesetDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(onDir, "settings.json"), []byte(`{"claudeProxyLockEnabled":true,"claudeProxyLockTarget":"Node1"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesetDir, profile.AILockRuleProviderName+".list"), []byte("PROCESS-NAME,CustomReinstallAI\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	enabled, killed, err = TerminateRunningAIClientsIfEnabled(AILockDetectOptions{
+		ExplicitDataDir: onDir,
+	})
+	if err != nil || !enabled || killed != 3 {
+		t.Fatalf("enabled case: enabled=%v killed=%d err=%v", enabled, killed, err)
+	}
+	wantPIDs := []int{201, 202, 204}
+	if !reflect.DeepEqual(killedPIDs, wantPIDs) {
+		t.Fatalf("killedPIDs = %v, want %v", killedPIDs, wantPIDs)
+	}
+}

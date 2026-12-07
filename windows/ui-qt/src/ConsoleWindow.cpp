@@ -4,6 +4,7 @@
 #include "I18n.h"
 #include "ModernWidgets.h"
 #include "TrayIconGenerator.h"
+#include "AppLogger.h"
 #include "WebView2Widget.h"
 
 #include <QApplication>
@@ -184,6 +185,8 @@ void ConsoleWindow::navigateTo(ConsolePage page, int subTab, const QString& diag
 }
 
 void ConsoleWindow::presentWindow() {
+    const bool wasVisible = isVisible();
+    const bool wasMin = isMinimized();
     if (isMinimized()) {
         showNormal();
     }
@@ -200,8 +203,27 @@ void ConsoleWindow::presentWindow() {
 #endif
     Win11Dwm::applyFramelessRoundedChrome(this, theme_ == QLatin1String("dark"));
     webView_->setPageActive(true);
+    const QJsonObject runtime = snapshot_.value(QStringLiteral("runtime")).toObject();
+    const int apiPort = runtime.value(QStringLiteral("api_port")).toInt();
+    const bool coreRunning = snapshot_.value(QStringLiteral("core_running")).toBool(false);
+    AppLogger::instance().info(
+        QStringLiteral("console"),
+        QStringLiteral("presentWindow wasVisible=%1 wasMin=%2 size=%3x%4 uiReady=%5 connected=%6 coreRunning=%7 apiPort=%8 page=%9 wv=(%10)")
+            .arg(wasVisible ? 1 : 0)
+            .arg(wasMin ? 1 : 0)
+            .arg(width())
+            .arg(height())
+            .arg(uiReady_ ? 1 : 0)
+            .arg(connected_ ? 1 : 0)
+            .arg(coreRunning ? 1 : 0)
+            .arg(apiPort)
+            .arg(static_cast<int>(currentPage_))
+            .arg(webView_->diagnosticSummary()));
     pushWindowState();
     syncTelemetryState();
+    if (!smokeMode_ && smokeTestMs_ <= 0 && uiReady_) {
+        webView_->runHealthProbe(QStringLiteral("present_window"));
+    }
 }
 
 void ConsoleWindow::showEvent(QShowEvent* event) {
@@ -215,6 +237,9 @@ void ConsoleWindow::showEvent(QShowEvent* event) {
 void ConsoleWindow::hideEvent(QHideEvent* event) {
     emit hotkeyRecordingChanged(false);
     QMainWindow::hideEvent(event);
+    AppLogger::instance().info(
+        QStringLiteral("console"),
+        QStringLiteral("hideEvent page=%1 uiReady=%2").arg(static_cast<int>(currentPage_)).arg(uiReady_ ? 1 : 0));
     webView_->setPageActive(false);
     stopTrafficStream();
     if (telemetryTimer_) {
@@ -251,7 +276,37 @@ bool ConsoleWindow::nativeEvent(const QByteArray& eventType, void* message, qint
     if (eventType == "windows_generic_MSG" || eventType == "windows_dispatcher_MSG") {
         MSG* msg = static_cast<MSG*>(message);
         if (msg->message == WM_QUERYENDSESSION || msg->message == WM_ENDSESSION) {
+            AppLogger::instance().info(QStringLiteral("power"), QStringLiteral("WM_ENDSESSION/QUERYENDSESSION msg=0x%1").arg(msg->message, 0, 16));
             allowClose_ = true;
+        }
+        if (msg->message == WM_POWERBROADCAST) {
+            if (msg->wParam == PBT_APMSUSPEND) {
+                AppLogger::instance().info(QStringLiteral("power"), QStringLiteral("WM_POWERBROADCAST PBT_APMSUSPEND visible=%1").arg(isVisible() ? 1 : 0));
+            } else if (msg->wParam == PBT_APMRESUMEAUTOMATIC || msg->wParam == PBT_APMRESUMESUSPEND) {
+                AppLogger::instance().info(
+                    QStringLiteral("power"),
+                    QStringLiteral("WM_POWERBROADCAST resume wParam=0x%1 visible=%2 uiReady=%3 wv=(%4)")
+                        .arg(static_cast<qulonglong>(msg->wParam), 0, 16)
+                        .arg(isVisible() ? 1 : 0)
+                        .arg(uiReady_ ? 1 : 0)
+                        .arg(webView_ ? webView_->diagnosticSummary() : QStringLiteral("null")));
+                if (isVisible() && webView_ && !smokeMode_ && smokeTestMs_ <= 0) {
+                    webView_->runHealthProbe(QStringLiteral("power_resume"));
+                }
+            }
+        }
+        if (msg->message == WM_DISPLAYCHANGE
+#ifdef WM_DPICHANGED
+            || msg->message == WM_DPICHANGED
+#endif
+        ) {
+            AppLogger::instance().info(
+                QStringLiteral("console"),
+                QStringLiteral("display/DPI change msg=0x%1 visible=%2 size=%3x%4")
+                    .arg(msg->message, 0, 16)
+                    .arg(isVisible() ? 1 : 0)
+                    .arg(width())
+                    .arg(height()));
         }
         if (msg->message == WM_NCCALCSIZE && msg->wParam == TRUE) {
             auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(msg->lParam);
@@ -290,6 +345,9 @@ bool ConsoleWindow::nativeEvent(const QByteArray& eventType, void* message, qint
 }
 
 void ConsoleWindow::onWebViewFailed(const QString& reason) {
+    AppLogger::instance().error(
+        QStringLiteral("console"),
+        QStringLiteral("onWebViewFailed: %1 (wv=%2)").arg(reason, webView_ ? webView_->diagnosticSummary() : QStringLiteral("null")));
     if (fallbackLabel_) {
         fallbackLabel_->setText(reason);
     }
@@ -330,8 +388,35 @@ void ConsoleWindow::onWebMessageReceived(const QJsonObject& msg) {
 
     if (type == QLatin1String("ui_ready")) {
         uiReady_ = true;
+        const QJsonObject runtime = snapshot_.value(QStringLiteral("runtime")).toObject();
+        const int apiPort = runtime.value(QStringLiteral("api_port")).toInt();
+        const bool coreRunning = snapshot_.value(QStringLiteral("core_running")).toBool(false);
+        AppLogger::instance().info(
+            QStringLiteral("webview2"),
+            QStringLiteral("received ui_ready connected=%1 coreRunning=%2 apiPort=%3 page=%4")
+                .arg(connected_ ? 1 : 0)
+                .arg(coreRunning ? 1 : 0)
+                .arg(apiPort)
+                .arg(static_cast<int>(currentPage_)));
         pushInitPayload();
         syncTelemetryState();
+        return;
+    }
+
+    if (type == QLatin1String("app_log")) {
+        const QString level = msg.value(QStringLiteral("level")).toString(QStringLiteral("INFO"));
+        const QString source = msg.value(QStringLiteral("source")).toString(QStringLiteral("app-web"));
+        const QString text = msg.value(QStringLiteral("message")).toString();
+        QString detailSuffix;
+        const QJsonValue detailVal = msg.value(QStringLiteral("detail"));
+        if (detailVal.isString() && !detailVal.toString().isEmpty()) {
+            detailSuffix = QStringLiteral(" detail=") + detailVal.toString();
+        } else if (detailVal.isObject()) {
+            detailSuffix = QStringLiteral(" detail=") + QString::fromUtf8(QJsonDocument(detailVal.toObject()).toJson(QJsonDocument::Compact));
+        } else if (detailVal.isArray()) {
+            detailSuffix = QStringLiteral(" detail=") + QString::fromUtf8(QJsonDocument(detailVal.toArray()).toJson(QJsonDocument::Compact));
+        }
+        AppLogger::instance().log(source, level, text + detailSuffix);
         return;
     }
 
@@ -499,12 +584,22 @@ void ConsoleWindow::handleMihomoMessage(const QJsonObject& msg) {
     }
 
     QNetworkReply* reply = netMgr_->sendCustomRequest(req, verb.toUtf8(), bodyBytes);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, id]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id, verb, path, apiPort]() {
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray payload = reply->readAll();
         const bool netOk = (reply->error() == QNetworkReply::NoError);
         const QString errStr = netOk ? QString() : reply->errorString();
         reply->deleteLater();
+
+        const bool callOk = (netOk && status >= 200 && status < 300);
+        if (!callOk) {
+            AppLogger::instance().logThrottled(
+                QStringLiteral("mihomo-%1-%2-%3").arg(verb, path).arg(status),
+                15000,
+                QStringLiteral("mihomo-api"),
+                QStringLiteral("WARN"),
+                QStringLiteral("%1 %2 failed (port=%3, status=%4, err=%5)").arg(verb, path).arg(apiPort).arg(status).arg(errStr));
+        }
 
         QJsonValue parsed;
         if (!payload.trimmed().isEmpty()) {
@@ -518,7 +613,7 @@ void ConsoleWindow::handleMihomoMessage(const QJsonObject& msg) {
         webView_->postJsonMessage(QJsonObject{
             {QStringLiteral("type"), QStringLiteral("mihomo_result")},
             {QStringLiteral("id"), id},
-            {QStringLiteral("ok"), netOk && status >= 200 && status < 300},
+            {QStringLiteral("ok"), callOk},
             {QStringLiteral("status"), status},
             {QStringLiteral("data"), parsed},
             {QStringLiteral("error"), errStr},
@@ -608,8 +703,18 @@ void ConsoleWindow::handleNativeAction(const QJsonObject& msg) {
     }
 
     if (action == QLatin1String("reload_ui")) {
+        AppLogger::instance().info(
+            QStringLiteral("webview2"),
+            QStringLiteral("native reload_ui requested (%1)").arg(webView_->diagnosticSummary()));
         webView_->reloadApp();
         reply(true);
+        return;
+    }
+
+    if (action == QLatin1String("probe_console_health")) {
+        const QString reason = msg.value(QStringLiteral("reason")).toString(QStringLiteral("unknown"));
+        probeConsoleBackendHealth(reason);
+        reply(true, QJsonObject{{QStringLiteral("probed"), true}});
         return;
     }
 
@@ -621,6 +726,79 @@ void ConsoleWindow::handleNativeAction(const QJsonObject& msg) {
     }
 
     reply(false, QJsonValue(), QStringLiteral("Unknown native action"));
+}
+
+QString ConsoleWindow::diagnosticSummary() const {
+    return QStringLiteral("visible=%1 size=%2x%3 uiReady=%4 page=%5 wv=(%6)")
+        .arg(isVisible() ? 1 : 0)
+        .arg(width())
+        .arg(height())
+        .arg(uiReady_ ? 1 : 0)
+        .arg(static_cast<int>(currentPage_))
+        .arg(webView_ ? webView_->diagnosticSummary() : QStringLiteral("null"));
+}
+
+void ConsoleWindow::probeConsoleBackendHealth(const QString& reason) {
+    const QJsonObject runtime = snapshot_.value(QStringLiteral("runtime")).toObject();
+    const int apiPort = runtime.value(QStringLiteral("api_port")).toInt();
+    const QString secret = runtime.value(QStringLiteral("api_secret")).toString();
+    const bool coreRunning = snapshot_.value(QStringLiteral("core_running")).toBool(false);
+    const QString dashUrl = snapshot_.value(QStringLiteral("dashboard_url")).toString();
+    AppLogger::instance().info(
+        QStringLiteral("console-probe"),
+        QStringLiteral("start reason=%1 visible=%2 uiReady=%3 connected=%4 coreRunning=%5 apiPort=%6 secretSet=%7 dashUrl=%8 wv=(%9)")
+            .arg(reason)
+            .arg(isVisible() ? 1 : 0)
+            .arg(uiReady_ ? 1 : 0)
+            .arg(connected_ ? 1 : 0)
+            .arg(coreRunning ? 1 : 0)
+            .arg(apiPort)
+            .arg(secret.isEmpty() ? 0 : 1)
+            .arg(AppLogger::sanitize(dashUrl))
+            .arg(webView_ ? webView_->diagnosticSummary() : QStringLiteral("null")));
+
+    if (apiPort <= 0) {
+        AppLogger::instance().warn(
+            QStringLiteral("console-probe"),
+            QStringLiteral("skipping HTTP probe (reason=%1): apiPort=%2").arg(reason).arg(apiPort));
+        return;
+    }
+
+    const QStringList endpoints{QStringLiteral("/version"), QStringLiteral("/ui/")};
+    for (const QString& endpoint : endpoints) {
+        QNetworkRequest req(QUrl(QStringLiteral("http://127.0.0.1:%1%2").arg(apiPort).arg(endpoint)));
+        req.setTransferTimeout(4000);
+        req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
+        if (!secret.isEmpty()) {
+            req.setRawHeader("Authorization", QByteArray("Bearer ") + secret.toUtf8());
+        }
+        const qint64 startedMs = QDateTime::currentMSecsSinceEpoch();
+        QNetworkReply* reply = netMgr_->get(req);
+        connect(reply, &QNetworkReply::finished, this, [reply, apiPort, endpoint, startedMs]() {
+            const qint64 elapsedMs = QDateTime::currentMSecsSinceEpoch() - startedMs;
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QByteArray body = reply->readAll();
+            const bool netOk = (reply->error() == QNetworkReply::NoError);
+            const QString errStr = reply->errorString();
+            reply->deleteLater();
+            if (!netOk && status == 0) {
+                AppLogger::instance().error(
+                    QStringLiteral("console-probe"),
+                    QStringLiteral("GET 127.0.0.1:%1%2 FAILED (%3ms): %4").arg(apiPort).arg(endpoint).arg(elapsedMs).arg(errStr));
+            } else if (status < 200 || status >= 400) {
+                const QString preview = QString::fromUtf8(body.left(160));
+                AppLogger::instance().warn(
+                    QStringLiteral("console-probe"),
+                    QStringLiteral("GET 127.0.0.1:%1%2 HTTP %3 bytes=%4 (%5ms) body=%6")
+                        .arg(apiPort).arg(endpoint).arg(status).arg(body.size()).arg(elapsedMs).arg(preview));
+            } else {
+                AppLogger::instance().info(
+                    QStringLiteral("console-probe"),
+                    QStringLiteral("GET 127.0.0.1:%1%2 HTTP %3 bytes=%4 (%5ms)")
+                        .arg(apiPort).arg(endpoint).arg(status).arg(body.size()).arg(elapsedMs));
+            }
+        });
+    }
 }
 
 void ConsoleWindow::applyThemePreference(const QString& theme) {
@@ -715,6 +893,15 @@ void ConsoleWindow::startTrafficStream() {
     });
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         if (trafficReply_ == reply) {
+            if (reply->error() != QNetworkReply::NoError && reply->error() != QNetworkReply::OperationCanceledError) {
+                AppLogger::instance().logThrottled(
+                    QStringLiteral("traffic-stream-err"), 30000,
+                    QStringLiteral("telemetry"), QStringLiteral("WARN"),
+                    QStringLiteral("traffic stream ended on port %1: code=%2 err=%3")
+                        .arg(lastTrafficPort_)
+                        .arg(static_cast<int>(reply->error()))
+                        .arg(reply->errorString()));
+            }
             trafficReply_ = nullptr;
             lastTrafficPort_ = 0;
             lastTrafficSecret_.clear();

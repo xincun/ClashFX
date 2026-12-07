@@ -192,6 +192,10 @@ final class CaptivePortalMonitor {
             pendingState = nil
             stateLock.unlock()
 
+            AppLogger.shared.info(
+                "captive",
+                "state changed active=\(st.active) iface=\(st.iface) stage=\(st.stage) waitingOnUI=\(st.waitingOnUI)"
+            )
             onChange(st)
         }
     }

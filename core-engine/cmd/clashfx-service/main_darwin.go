@@ -374,10 +374,12 @@ func main() {
 		if err == nil {
 			_ = json.NewEncoder(os.Stdout).Encode(resp)
 		}
+	case "kill-ai-clients":
+		err = runKillAIClientsCmd(args)
 	case "version":
 		fmt.Println("clashfx-service 1.0")
 	default:
-		err = fmt.Errorf("usage: %s [daemon|install|uninstall|start|stop|status|console|version]", filepath.Base(os.Args[0]))
+		err = fmt.Errorf("usage: %s [daemon|install|uninstall|start|stop|status|kill-ai-clients|console|version]", filepath.Base(os.Args[0]))
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
