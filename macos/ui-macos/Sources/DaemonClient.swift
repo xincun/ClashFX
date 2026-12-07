@@ -128,6 +128,14 @@ final class DaemonClient {
         }
     }
 
+    func callSync(
+        method: String,
+        params: [String: Any] = [:],
+        timeoutSeconds: Int = 5
+    ) -> Bool {
+        performBlockingRPC(method: method, params: params, timeoutSeconds: timeoutSeconds).ok
+    }
+
     @discardableResult
     func sendQuitDaemonSync(forceRestoreProxy: Bool = false, killAiClients: Bool = false, timeoutSeconds: Int = 2) -> Bool {
         stopReconnect()

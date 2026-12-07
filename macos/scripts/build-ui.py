@@ -39,6 +39,8 @@ def main() -> int:
                 "WebKit",
                 "-framework",
                 "Carbon",
+                "-framework",
+                "SystemConfiguration",
                 *sources,
                 "-o",
                 str(out_bin),

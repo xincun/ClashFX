@@ -25,7 +25,7 @@ test-go-race:
 
 typecheck-macos:
 ifeq ($(UNAME_S),Darwin)
-	xcrun swiftc -typecheck -sdk "$$(xcrun --sdk macosx --show-sdk-path)" -target $(SWIFT_TARGET) -framework Cocoa -framework WebKit -framework Carbon macos/ui-macos/Sources/*.swift
+	xcrun swiftc -typecheck -sdk "$$(xcrun --sdk macosx --show-sdk-path)" -target $(SWIFT_TARGET) -framework Cocoa -framework WebKit -framework Carbon -framework SystemConfiguration macos/ui-macos/Sources/*.swift
 else
 	@echo "Skipping macOS Swift typecheck on $(UNAME_S)"
 endif

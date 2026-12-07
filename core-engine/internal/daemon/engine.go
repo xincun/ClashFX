@@ -123,21 +123,25 @@ type DaemonSnapshot struct {
 	NodeServices           nodeservices.RuntimeSnapshot       `json:"node_services"`
 	ActiveNetwork          features.ActiveNetworkSignature    `json:"active_network"`
 	SuspendedByNetwork     string                             `json:"suspended_by_network,omitempty"`
+	CaptivePortal          *features.CaptivePortalStatus      `json:"captive_portal,omitempty"`
 	LastError              string                             `json:"last_error,omitempty"`
 }
 
+const captivePortalHintTTL = 2 * time.Second
+
 type Engine struct {
-	cfg          Config
-	store        *profile.Store
-	subMgr       *subscription.Manager
-	sysProxy     *sysproxy.Manager
-	nodeStore    *nodeservices.Store
-	nodeCoord    *nodeservices.Coordinator
-	ctrl         *transaction.Controller
-	localRunner  *service.Runner
-	coreHelper   subscription.BinaryCoreHelper
+	cfg         Config
+	store       *profile.Store
+	subMgr      *subscription.Manager
+	sysProxy    *sysproxy.Manager
+	nodeStore   *nodeservices.Store
+	nodeCoord   *nodeservices.Coordinator
+	ctrl        *transaction.Controller
+	localRunner *service.Runner
+	coreHelper  subscription.BinaryCoreHelper
 
 	opMu              sync.Mutex
+	sysProxyMu        sync.Mutex
 	installMu         sync.Mutex
 	upgradeMu         sync.Mutex
 	allowPromptUAC    bool
@@ -147,6 +151,9 @@ type Engine struct {
 	coreViaService    bool
 	coreVersion       string
 	suspendedByNet    string
+	captivePortal     features.CaptivePortalStatus
+	captiveHintAt     time.Time
+	captiveDetector   func() features.CaptivePortalStatus
 	lastApplyErr      string
 	desiredCoreActive bool
 	lastCoreRunning   bool
@@ -223,17 +230,18 @@ func NewEngine(cfg Config, onPush func()) (*Engine, error) {
 	daemonLog, _ := applog.NewRotatingFile(filepath.Join(logsDir, "clashfx-daemon.log"), applog.DefaultMaxBytes, applog.DefaultMaxBackups)
 
 	eng := &Engine{
-		cfg:         cfg,
-		store:       store,
-		subMgr:      subMgr,
-		sysProxy:    sysProxy,
-		nodeStore:   nodeStore,
-		localRunner: localRunner,
-		coreHelper:  helper,
-		logsDir:     logsDir,
-		daemonLog:   daemonLog,
-		stopBgCh:    make(chan struct{}),
-		onPush:      onPush,
+		cfg:             cfg,
+		store:           store,
+		subMgr:          subMgr,
+		sysProxy:        sysProxy,
+		nodeStore:       nodeStore,
+		localRunner:     localRunner,
+		coreHelper:      helper,
+		logsDir:         logsDir,
+		daemonLog:       daemonLog,
+		captiveDetector: features.DetectCaptivePortal,
+		stopBgCh:        make(chan struct{}),
+		onPush:          onPush,
 	}
 
 	eng.ctrl = transaction.NewController(
@@ -905,13 +913,103 @@ func (e *Engine) currentNetworkSignature(forceRefresh bool) features.ActiveNetwo
 	return sig
 }
 
-func (e *Engine) reconcileSystemProxy() {
+// SetCaptivePortalState processes an immediate OS captive-portal transition
+// reported by the native host (e.g. macOS SCDynamicStore CaptiveNetwork).
+// When active, it pauses only the OS system proxy on the captive interface
+// while keeping TUN and AI Guard fully active so AI traffic cannot leak.
+func (e *Engine) SetCaptivePortalState(st features.CaptivePortalStatus) {
 	if e.isShuttingDown() {
 		return
 	}
+	st.Interface = strings.TrimSpace(st.Interface)
+	st.Stage = strings.TrimSpace(st.Stage)
+	st.Active = st.Active || features.IsActiveCaptiveStage(st.Stage, st.WaitingOnUI)
+
+	e.sysProxyMu.Lock()
+	defer e.sysProxyMu.Unlock()
+
+	e.statusMu.Lock()
+	prev := e.captivePortal
+	e.captivePortal = st
+	e.captiveHintAt = time.Now()
+	e.statusMu.Unlock()
+
+	changed := prev != st
+	if st.Active {
+		if !prev.Active || prev.Interface != st.Interface || prev.Stage != st.Stage {
+			e.logf("INFO", "captive portal active (iface=%s, stage=%s, waiting_on_ui=%v); pausing OS system proxy while keeping TUN/AI Guard active",
+				st.Interface, st.Stage, st.WaitingOnUI)
+		}
+		eff := e.effectiveRuntimeSettings(e.store.Settings())
+		if eff.SystemProxyEnabled {
+			if err := e.sysProxy.SuspendForCaptivePortal(st.Interface); err != nil {
+				e.logf("WARN", "suspend system proxy for captive portal (%s): %v", st.Interface, err)
+			}
+		}
+		if changed {
+			e.notifyStateChanged()
+		}
+		return
+	}
+
+	if prev.Active {
+		e.logf("INFO", "captive portal cleared (iface=%s, stage=%s); restoring OS system proxy", st.Interface, st.Stage)
+	}
+	e.reconcileSystemProxyLocked(true)
+	if changed {
+		e.notifyStateChanged()
+	}
+}
+
+func (e *Engine) reconcileSystemProxy() {
+	e.sysProxyMu.Lock()
+	defer e.sysProxyMu.Unlock()
+	e.reconcileSystemProxyLocked(false)
+}
+
+func (e *Engine) reconcileSystemProxyLocked(skipCaptiveProbe bool) {
+	if e.isShuttingDown() {
+		return
+	}
+
+	e.statusMu.RLock()
+	captive := e.captivePortal
+	hintAt := e.captiveHintAt
+	detector := e.captiveDetector
+	e.statusMu.RUnlock()
+
+	if !skipCaptiveProbe && detector != nil && (!captive.Active || time.Since(hintAt) > captivePortalHintTTL) {
+		detected := detector()
+		if detected.Active != captive.Active || (detected.Active && (detected.Interface != captive.Interface || detected.Stage != captive.Stage)) {
+			if detected.Active {
+				e.logf("INFO", "captive portal detected via OS state (iface=%s, stage=%s, waiting_on_ui=%v); pausing OS system proxy while keeping TUN/AI Guard active",
+					detected.Interface, detected.Stage, detected.WaitingOnUI)
+			} else if captive.Active {
+				e.logf("INFO", "captive portal cleared via OS state (iface=%s); restoring OS system proxy", captive.Interface)
+			}
+		}
+		e.statusMu.Lock()
+		e.captivePortal = detected
+		e.statusMu.Unlock()
+		captive = detected
+	}
+
 	settings := e.store.Settings()
 	eff := e.effectiveRuntimeSettings(settings)
 	rt := e.ctrl.LastState()
+
+	if captive.Active {
+		// Pause OS system proxy on the captive interface even when AI Lock is
+		// active: TUN and OS AI Guard remain armed so AI processes cannot leak,
+		// while macOS Captive Network Assistant (scoped to en0) can load cleanly.
+		if eff.SystemProxyEnabled {
+			if err := e.sysProxy.SuspendForCaptivePortal(captive.Interface); err != nil {
+				e.logf("WARN", "suspend system proxy for captive portal (%s): %v", captive.Interface, err)
+			}
+		}
+		return
+	}
+
 	sig := e.currentNetworkSignature(true)
 	matchedRule, shouldSuspend := features.MatchSuspendNetwork(sig, settings.SuspendNetworks)
 	if settings.AILockEnabled {
@@ -994,12 +1092,14 @@ func (e *Engine) backgroundMaintenanceLoop() {
 		case <-netTicker.C:
 			e.statusMu.RLock()
 			prevSuspended := e.suspendedByNet
+			prevCaptive := e.captivePortal
 			e.statusMu.RUnlock()
 			e.reconcileSystemProxy()
 			e.statusMu.RLock()
 			currSuspended := e.suspendedByNet
+			currCaptive := e.captivePortal
 			e.statusMu.RUnlock()
-			if currSuspended != prevSuspended {
+			if currSuspended != prevSuspended || currCaptive != prevCaptive {
 				e.notifyStateChanged()
 			}
 		case <-subTicker.C:
@@ -1400,11 +1500,17 @@ func (e *Engine) Snapshot() DaemonSnapshot {
 
 	e.statusMu.RLock()
 	suspended := e.suspendedByNet
+	captiveSt := e.captivePortal
 	viaSvc := e.coreViaService
 	coreVer := e.coreVersion
 	lastErr := e.lastApplyErr
 	logsDir := e.logsDir
 	e.statusMu.RUnlock()
+	var captivePtr *features.CaptivePortalStatus
+	if captiveSt.Active {
+		cp := captiveSt
+		captivePtr = &cp
+	}
 	if logsDir == "" {
 		logsDir = filepath.Join(e.store.AppDataDir(), "logs")
 		_ = os.MkdirAll(logsDir, 0700)
@@ -1472,6 +1578,7 @@ func (e *Engine) Snapshot() DaemonSnapshot {
 		NodeServices:           nsSnap,
 		ActiveNetwork:          sig,
 		SuspendedByNetwork:     suspended,
+		CaptivePortal:          captivePtr,
 		LastError:              lastErr,
 	}
 }

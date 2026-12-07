@@ -229,3 +229,156 @@ esac
 		t.Fatalf("fallback cleaned = %v, want [AX88179A]", fbCleaned)
 	}
 }
+
+func TestDarwinCaptivePortalFastSuspendAndMultiServiceResume(t *testing.T) {
+	cmdDir := t.TempDir()
+	logFile := filepath.Join(cmdDir, "calls.log")
+	stateDir := filepath.Join(cmdDir, "svc-state")
+	if err := os.MkdirAll(stateDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	routeScript := `#!/bin/sh
+echo "   route to: default"
+echo "    gateway: 30.45.240.1"
+echo "  interface: en0"
+`
+	if err := os.WriteFile(filepath.Join(cmdDir, "route"), []byte(routeScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	nsScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+cmd="$1"
+svc="$2"
+safe=$(printf '%%s' "$svc" | tr ' /' '__')
+f=%q/"$safe"
+case "$cmd" in
+  -listnetworkserviceorder)
+    cat <<'EOF'
+(1) AX88179A
+(Hardware Port: AX88179A, Device: en7)
+
+(2) Wi-Fi
+(Hardware Port: Wi-Fi, Device: en0)
+EOF
+    ;;
+  -getwebproxy|-getsecurewebproxy|-getsocksfirewallproxy)
+    if [ -f "$f.env" ]; then
+      . "$f.env"
+      echo "Enabled: $ENABLED"
+      echo "Server: $HOST"
+      echo "Port: $PORT"
+    else
+      echo "Enabled: No"
+      echo "Server: "
+      echo "Port: 0"
+    fi
+    ;;
+  -getproxybypassdomains)
+    if [ -f "$f.bypass" ]; then
+      cat "$f.bypass"
+    else
+      echo "There aren't any bypass domains set on $svc."
+    fi
+    ;;
+  -getautoproxyurl)
+    echo "URL: (null)"
+    echo "Enabled: No"
+    ;;
+  -setwebproxy)
+    printf 'ENABLED=Yes\nHOST=%%s\nPORT=%%s\n' "$3" "$4" > "$f.env"
+    ;;
+  -setwebproxystate)
+    if [ "$3" = "off" ]; then
+      printf 'ENABLED=No\nHOST=\nPORT=0\n' > "$f.env"
+    fi
+    ;;
+  -setproxybypassdomains)
+    shift 2
+    : > "$f.bypass"
+    for d in "$@"; do
+      if [ "$d" = "Empty" ]; then
+        rm -f "$f.bypass"
+        break
+      fi
+      printf '%%s\n' "$d" >> "$f.bypass"
+    done
+    ;;
+esac
+`, logFile, stateDir)
+	if err := os.WriteFile(filepath.Join(cmdDir, "networksetup"), []byte(nsScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("CLASHFX_DISABLE_OS_SYSPROXY", "")
+	t.Setenv("CLASHFX_DARWIN_CMD_DIR", cmdDir)
+
+	backend := NewOSBackend()
+	mgr := NewManager(t.TempDir(), backend)
+
+	// 1. Apply configures both Wi-Fi (en0) and AX88179A (en7) and caches device->service mapping.
+	if err := mgr.Apply(7890, "127.0.0.1,captive.apple.com"); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	if err := os.WriteFile(logFile, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. SuspendForCaptivePortal("en0") must use cached service name (no -listnetworkserviceorder)
+	// and only turn off web/secureweb/socks on Wi-Fi without touching AX88179A or bypass domains.
+	if err := mgr.SuspendForCaptivePortal("en0"); err != nil {
+		t.Fatalf("SuspendForCaptivePortal(en0) failed: %v", err)
+	}
+	if !mgr.IsCaptiveSuspended() {
+		t.Fatal("expected IsCaptiveSuspended() == true")
+	}
+	callsBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := string(callsBytes)
+	if strings.Contains(calls, "-listnetworkserviceorder") {
+		t.Fatalf("expected cached en0->Wi-Fi lookup without -listnetworkserviceorder, got:\n%s", calls)
+	}
+	if strings.Contains(calls, "AX88179A") || strings.Contains(calls, "-setproxybypassdomains") {
+		t.Fatalf("captive fast-suspend must not touch unrelated services or bypass list:\n%s", calls)
+	}
+	for _, want := range []string{
+		"-setwebproxystate Wi-Fi off",
+		"-setsecurewebproxystate Wi-Fi off",
+		"-setsocksfirewallproxystate Wi-Fi off",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Fatalf("expected %q in calls:\n%s", want, calls)
+		}
+	}
+
+	// 3. Idempotent repeat call on same captive interface emits zero additional commands.
+	if err := os.WriteFile(logFile, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SuspendForCaptivePortal("en0"); err != nil {
+		t.Fatalf("repeat SuspendForCaptivePortal(en0) failed: %v", err)
+	}
+	if repeatCalls, _ := os.ReadFile(logFile); len(strings.TrimSpace(string(repeatCalls))) != 0 {
+		t.Fatalf("expected zero calls on idempotent captive suspend, got:\n%s", string(repeatCalls))
+	}
+
+	// 4. Even though AX88179A still has ProxyEnable=1 (so ReadState falls through to AX88179A),
+	// ReconcileIfExpected MUST recognize captiveSuspended=true and re-enable Wi-Fi proxy!
+	repaired, err := mgr.ReconcileIfExpected(true, 7890, "127.0.0.1,captive.apple.com")
+	if err != nil {
+		t.Fatalf("ReconcileIfExpected failed: %v", err)
+	}
+	if !repaired {
+		t.Fatal("expected ReconcileIfExpected to repair Wi-Fi proxy after captive suspension even when secondary service stayed enabled")
+	}
+	if mgr.IsCaptiveSuspended() {
+		t.Fatal("expected IsCaptiveSuspended() == false after ReconcileIfExpected")
+	}
+	wifiEnv, _ := os.ReadFile(filepath.Join(stateDir, "Wi-Fi.env"))
+	if !strings.Contains(string(wifiEnv), "ENABLED=Yes") {
+		t.Fatalf("expected Wi-Fi proxy restored to Enabled=Yes, got:\n%s", string(wifiEnv))
+	}
+}

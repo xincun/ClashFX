@@ -1765,3 +1765,146 @@ func TestMalformedRPCParamsRejectedAndBareIPRouteExcludes(t *testing.T) {
 		t.Fatalf("unexpected extracted route-exclude CIDRs: %q", joined)
 	}
 }
+
+func TestCaptivePortalPausesSystemProxyUnderAILockAndRestores(t *testing.T) {
+	t.Setenv("CLASHFX_DISABLE_OS_SYSPROXY", "1")
+	t.Setenv("CLASHFX_DISABLE_LAUNCH_AGENT", "1")
+	t.Setenv("CLASHFX_DISABLE_LEGACY_PLIST_MIGRATION", "1")
+	t.Setenv("CLASHFX_DISABLE_PRIVILEGED_SERVICE", "1")
+
+	appData := t.TempDir()
+	binDir := t.TempDir()
+	coreName := "mihomo_core"
+	if runtime.GOOS == "windows" {
+		coreName += ".exe"
+	}
+	compileFakeDaemonCore(t, filepath.Join(binDir, coreName), "v1.19.24")
+
+	srv, err := NewServer(filepath.Join(appData, "d.sock"), Config{AppDataDir: appData, BinDir: binDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	eng := srv.Engine()
+	var osCaptive features.CaptivePortalStatus
+	eng.statusMu.Lock()
+	eng.captiveDetector = func() features.CaptivePortalStatus {
+		return osCaptive
+	}
+	eng.statusMu.Unlock()
+
+	subYAML := `mixed-port: 17915
+proxies:
+  - name: NodeA
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [NodeA, DIRECT]
+rules:
+  - MATCH,Proxy
+`
+	if err := profile.WriteFileAtomic(eng.store.ProfilePath("work"), []byte(subYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appData, "subscriptions.json"), []byte(`[{"name":"work","url":"https://example.invalid/work"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.UpdateSettings(func(s *profile.AppSettings) error {
+		s.SelectedProfile = "work"
+		s.SystemProxyEnabled = true
+		s.EnhancedMode = false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.applyAndSync(context.Background(), false, false); err != nil {
+		t.Fatalf("initial applyAndSync failed: %v", err)
+	}
+	// Arm AI Proxy Lock + EnhancedMode settings in the store (matching production AI Lock state
+	// without requiring a live root ClashFXService in isolated unit tests).
+	if _, err := eng.store.UpdateSettings(func(s *profile.AppSettings) error {
+		s.EnhancedMode = true
+		s.AILockEnabled = true
+		s.AILockTarget = "NodeA"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eng.reconcileSystemProxy()
+
+	st0, err := eng.sysProxy.CurrentOSState()
+	if err != nil || st0.ProxyEnable != 1 {
+		t.Fatalf("expected OS system proxy enabled before captive portal, got %+v (err=%v)", st0, err)
+	}
+
+	// 1. Native host reports Captive Portal entering Maintain / UIRequired via RPC.
+	osCaptive = features.CaptivePortalStatus{
+		Active:      true,
+		Interface:   "en0",
+		Stage:       "UIRequired",
+		WaitingOnUI: true,
+	}
+	resp := srv.dispatch(&clientConn{}, RPCRequest{
+		ID:     10,
+		Method: "set_captive_portal_state",
+		Params: json.RawMessage(`{"active":true,"interface":"en0","stage":"UIRequired","waiting_on_ui":true}`),
+	})
+	if !resp.OK {
+		t.Fatalf("set_captive_portal_state(active=true) failed: %+v", resp)
+	}
+
+	// System Proxy MUST be paused even though AI Lock is ON, while AI Lock + EnhancedMode stay active!
+	st1, err := eng.sysProxy.CurrentOSState()
+	if err != nil || st1.ProxyEnable != 0 {
+		t.Fatalf("expected OS system proxy paused during captive portal under AI Lock, got %+v (err=%v)", st1, err)
+	}
+	snap1 := eng.Snapshot()
+	if !snap1.Settings.AILockEnabled || !snap1.Settings.EnhancedMode || !snap1.Settings.SystemProxyEnabled {
+		t.Fatalf("expected AI Lock / EnhancedMode / SystemProxyEnabled settings preserved, got %+v", snap1.Settings)
+	}
+	if snap1.CaptivePortal == nil || !snap1.CaptivePortal.Active || snap1.CaptivePortal.Interface != "en0" {
+		t.Fatalf("expected Snapshot.CaptivePortal active on en0, got %+v", snap1.CaptivePortal)
+	}
+
+	// Periodic reconcile while OS still reports captive must keep system proxy paused.
+	eng.reconcileSystemProxy()
+	st2, _ := eng.sysProxy.CurrentOSState()
+	if st2.ProxyEnable != 0 {
+		t.Fatalf("expected reconcileSystemProxy to keep proxy paused while captive portal active, got %+v", st2)
+	}
+
+	// 2. Native host reports Captive Portal cleared (Online) -> immediately restores system proxy.
+	osCaptive = features.CaptivePortalStatus{Active: false, Interface: "en0", Stage: "Online"}
+	respClear := srv.dispatch(&clientConn{}, RPCRequest{
+		ID:     11,
+		Method: "set_captive_portal_state",
+		Params: json.RawMessage(`{"active":false,"interface":"en0","stage":"Online","waiting_on_ui":false}`),
+	})
+	if !respClear.OK {
+		t.Fatalf("set_captive_portal_state(active=false) failed: %+v", respClear)
+	}
+	st3, err := eng.sysProxy.CurrentOSState()
+	if err != nil || st3.ProxyEnable != 1 {
+		t.Fatalf("expected OS system proxy restored after captive portal cleared, got %+v (err=%v)", st3, err)
+	}
+	if snap3 := eng.Snapshot(); snap3.CaptivePortal != nil {
+		t.Fatalf("expected Snapshot.CaptivePortal cleared, got %+v", snap3.CaptivePortal)
+	}
+
+	// 3. Fallback self-healing: if UI hint goes stale after captivePortalHintTTL while OS detector
+	// reports Online, periodic reconcileSystemProxy automatically restores system proxy.
+	eng.SetCaptivePortalState(features.CaptivePortalStatus{Active: true, Interface: "en0", Stage: "Maintain"})
+	eng.statusMu.Lock()
+	eng.captiveHintAt = time.Now().Add(-10 * time.Second)
+	eng.statusMu.Unlock()
+	osCaptive = features.CaptivePortalStatus{}
+	eng.reconcileSystemProxy()
+	st4, _ := eng.sysProxy.CurrentOSState()
+	if st4.ProxyEnable != 1 {
+		t.Fatalf("expected stale captive hint to self-heal and restore system proxy, got %+v", st4)
+	}
+}

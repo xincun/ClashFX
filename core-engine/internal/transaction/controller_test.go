@@ -694,3 +694,98 @@ rules:
 		t.Fatalf("post-reset Apply = (mixed=%d, api=%d, forceRestart=%v), want (7890, 19090, true)", st8.MixedPort, st8.APIPort, applier.lastForceRestart)
 	}
 }
+
+func TestTunDefaultSnifferInjectedAndUserSnifferPreserved(t *testing.T) {
+	store, err := profile.NewStore(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	baseYAML := `mixed-port: 7890
+proxies:
+  - name: NodeA
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [NodeA, DIRECT]
+rules:
+  - MATCH,Proxy
+`
+	if err := profile.WriteFileAtomic(store.ProfilePath("config"), []byte(baseYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	applier := &mockApplier{}
+	ctrl := NewController(store, applier, "")
+	ctrl.SetPortProbeForTest(func(int, bool) (bool, bool) { return true, false })
+
+	// 1. EnhancedMode=true injects safe default sniffer (HTTP/TLS/QUIC, parse-pure-ip=true, override-destination=false).
+	_, _ = store.UpdateSettings(func(s *profile.AppSettings) error {
+		s.EnhancedMode = true
+		return nil
+	})
+	if _, err := ctrl.Apply(context.Background(), false); err != nil {
+		t.Fatalf("Apply(EnhancedMode=true) failed: %v", err)
+	}
+	var doc1 struct {
+		Sniffer struct {
+			Enable              bool           `yaml:"enable"`
+			ForceDNSMapping     bool           `yaml:"force-dns-mapping"`
+			ParsePureIP         bool           `yaml:"parse-pure-ip"`
+			OverrideDestination bool           `yaml:"override-destination"`
+			Sniff               map[string]any `yaml:"sniff"`
+			SkipDomain          []string       `yaml:"skip-domain"`
+		} `yaml:"sniffer"`
+	}
+	if err := yaml.Unmarshal([]byte(applier.appliedData), &doc1); err != nil {
+		t.Fatalf("unmarshal runtime yaml: %v", err)
+	}
+	if !doc1.Sniffer.Enable || !doc1.Sniffer.ForceDNSMapping || !doc1.Sniffer.ParsePureIP || doc1.Sniffer.OverrideDestination {
+		t.Fatalf("unexpected default TUN sniffer config: %+v", doc1.Sniffer)
+	}
+	for _, proto := range []string{"HTTP", "TLS", "QUIC"} {
+		if _, ok := doc1.Sniffer.Sniff[proto]; !ok {
+			t.Fatalf("expected protocol %s in default sniffer.sniff, got %+v", proto, doc1.Sniffer.Sniff)
+		}
+	}
+
+	// 2. EnhancedMode=false does not force sniffer injection.
+	_, _ = store.UpdateSettings(func(s *profile.AppSettings) error {
+		s.EnhancedMode = false
+		return nil
+	})
+	if _, err := ctrl.Apply(context.Background(), false); err != nil {
+		t.Fatalf("Apply(EnhancedMode=false) failed: %v", err)
+	}
+	if strings.Contains(applier.appliedData, "\nsniffer:") || strings.HasPrefix(applier.appliedData, "sniffer:") {
+		t.Fatalf("expected no sniffer injected when EnhancedMode=false, got:\n%s", applier.appliedData)
+	}
+
+	// 3. Explicit user sniffer in profile is preserved intact under EnhancedMode=true.
+	customSnifferYAML := baseYAML + "\nsniffer:\n  enable: false\n"
+	if err := profile.WriteFileAtomic(store.ProfilePath("config"), []byte(customSnifferYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.UpdateSettings(func(s *profile.AppSettings) error {
+		s.EnhancedMode = true
+		return nil
+	})
+	if _, err := ctrl.Apply(context.Background(), false); err != nil {
+		t.Fatalf("Apply(custom sniffer) failed: %v", err)
+	}
+	var doc3 struct {
+		Sniffer struct {
+			Enable bool `yaml:"enable"`
+		} `yaml:"sniffer"`
+	}
+	if err := yaml.Unmarshal([]byte(applier.appliedData), &doc3); err != nil {
+		t.Fatalf("unmarshal custom sniffer yaml: %v", err)
+	}
+	if doc3.Sniffer.Enable {
+		t.Fatalf("expected explicit user sniffer.enable=false to be preserved, got:\n%s", applier.appliedData)
+	}
+}

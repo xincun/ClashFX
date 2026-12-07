@@ -72,18 +72,27 @@ type Backend interface {
 	WriteState(OSProxyState) error
 }
 
+// captiveSuspendBackend is optionally implemented by OS backends that can
+// disable proxy flags on a single physical interface quickly without rewriting
+// unrelated network services or bypass lists.
+type captiveSuspendBackend interface {
+	DisableInterfaceProxy(device string) error
+}
+
 type persistedSnapshot struct {
 	PreClashFXState    OSProxyState `json:"pre_clashfx_state"`
 	AppliedProxyServer string       `json:"applied_proxy_server"`
 }
 
-// Manager manages Windows HKCU WinINet system proxy settings with crash-safe
-// pre-enable snapshotting, AI Proxy Lock fail-closed exit semantics, one-click
-// full reset, and wake/drift self-healing.
+// Manager manages OS system proxy settings with crash-safe pre-enable
+// snapshotting, AI Proxy Lock fail-closed exit semantics, one-click full reset,
+// captive portal temporary suspension, and wake/drift self-healing.
 type Manager struct {
-	mu           sync.Mutex
-	snapshotPath string
-	backend      Backend
+	mu               sync.Mutex
+	snapshotPath     string
+	backend          Backend
+	captiveSuspended bool
+	captiveIface     string
 }
 
 func NewManager(appDataDir string, backend Backend) *Manager {
@@ -168,10 +177,62 @@ func (m *Manager) Apply(port int, customBypass string) error {
 		ProxyOverride:    override,
 		HasAutoConfigURL: false,
 	}
-	return m.backend.WriteState(desired)
+	if err := m.backend.WriteState(desired); err != nil {
+		return err
+	}
+	m.captiveSuspended = false
+	m.captiveIface = ""
+	return nil
 }
 
-// Restore reverts HKCU Internet Settings back to the pre-ClashFX snapshot (or
+// SuspendForCaptivePortal temporarily disables OS system proxy on the captive
+// portal interface (or globally if the backend lacks per-interface control)
+// while preserving the pre-ClashFX snapshot so normal proxy state can be
+// restored cleanly as soon as portal authentication completes.
+func (m *Manager) SuspendForCaptivePortal(iface string) error {
+	normIface := strings.TrimSpace(iface)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.captiveSuspended && strings.EqualFold(m.captiveIface, normIface) {
+		return nil
+	}
+
+	if fast, ok := m.backend.(captiveSuspendBackend); ok {
+		if err := fast.DisableInterfaceProxy(normIface); err != nil {
+			return err
+		}
+		m.captiveSuspended = true
+		m.captiveIface = normIface
+		return nil
+	}
+
+	cur, err := m.backend.ReadState()
+	if err != nil {
+		return err
+	}
+	if cur.ProxyEnable != 0 || cur.HasAutoConfigURL {
+		cur.ProxyEnable = 0
+		cur.HasAutoConfigURL = false
+		cur.AutoConfigURL = ""
+		if err := m.backend.WriteState(cur); err != nil {
+			return err
+		}
+	}
+	m.captiveSuspended = true
+	m.captiveIface = normIface
+	return nil
+}
+
+// IsCaptiveSuspended reports whether the system proxy is currently paused for
+// an active OS captive portal authentication session.
+func (m *Manager) IsCaptiveSuspended() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.captiveSuspended
+}
+
+// Restore reverts OS system proxy settings back to the pre-ClashFX snapshot (or
 // disables ProxyEnable if no snapshot exists) and removes the snapshot file.
 func (m *Manager) Restore() error {
 	m.mu.Lock()
@@ -186,6 +247,8 @@ func (m *Manager) Restore() error {
 			return err
 		}
 		_ = os.Remove(m.snapshotPath)
+		m.captiveSuspended = false
+		m.captiveIface = ""
 		return nil
 	}
 
@@ -194,10 +257,17 @@ func (m *Manager) Restore() error {
 		return err
 	}
 	if cur.ProxyEnable == 0 {
+		m.captiveSuspended = false
+		m.captiveIface = ""
 		return nil
 	}
 	cur.ProxyEnable = 0
-	return m.backend.WriteState(cur)
+	if err := m.backend.WriteState(cur); err != nil {
+		return err
+	}
+	m.captiveSuspended = false
+	m.captiveIface = ""
+	return nil
 }
 
 // Shutdown handles graceful daemon termination and restores pre-ClashFX proxy
@@ -221,6 +291,8 @@ func (m *Manager) CleanupForUninstall() error {
 			return wErr
 		}
 		_ = os.Remove(m.snapshotPath)
+		m.captiveSuspended = false
+		m.captiveIface = ""
 		return nil
 	}
 
@@ -230,8 +302,12 @@ func (m *Manager) CleanupForUninstall() error {
 	}
 	if cur.ProxyEnable != 0 && isLoopbackProxyServer(cur.ProxyServer) {
 		cur.ProxyEnable = 0
-		return m.backend.WriteState(cur)
+		if err := m.backend.WriteState(cur); err != nil {
+			return err
+		}
 	}
+	m.captiveSuspended = false
+	m.captiveIface = ""
 	return nil
 }
 
@@ -253,28 +329,36 @@ func (m *Manager) ForceClearAll() error {
 		return err
 	}
 	_ = os.Remove(m.snapshotPath)
+	m.captiveSuspended = false
+	m.captiveIface = ""
 	return nil
 }
 
-// ReconcileIfExpected checks HKCU after system wake or network switch and
-// re-applies 127.0.0.1:<port> if another process or sleep transition cleared it.
+// ReconcileIfExpected checks OS proxy settings after system wake, captive portal
+// completion, or network switch and re-applies 127.0.0.1:<port> if cleared or drifted.
 func (m *Manager) ReconcileIfExpected(expectedEnabled bool, port int, customBypass string) (repaired bool, err error) {
 	if !expectedEnabled || port < 1 || port > 65535 {
 		return false, nil
 	}
 	m.mu.Lock()
-	cur, err := m.backend.ReadState()
+	wasCaptiveSuspended := m.captiveSuspended
+	var cur OSProxyState
+	if !wasCaptiveSuspended {
+		cur, err = m.backend.ReadState()
+	}
 	m.mu.Unlock()
 	if err != nil {
 		return false, err
 	}
-	wantServer := fmt.Sprintf("127.0.0.1:%d", port)
-	wantOverride := FormatBypassForOS(customBypass)
-	if cur.ProxyEnable == 1 &&
-		strings.EqualFold(strings.TrimSpace(cur.ProxyServer), wantServer) &&
-		strings.EqualFold(strings.TrimSpace(cur.ProxyOverride), strings.TrimSpace(wantOverride)) &&
-		!cur.HasAutoConfigURL {
-		return false, nil
+	if !wasCaptiveSuspended {
+		wantServer := fmt.Sprintf("127.0.0.1:%d", port)
+		wantOverride := FormatBypassForOS(customBypass)
+		if cur.ProxyEnable == 1 &&
+			strings.EqualFold(strings.TrimSpace(cur.ProxyServer), wantServer) &&
+			strings.EqualFold(strings.TrimSpace(cur.ProxyOverride), strings.TrimSpace(wantOverride)) &&
+			!cur.HasAutoConfigURL {
+			return false, nil
+		}
 	}
 	if err := m.Apply(port, customBypass); err != nil {
 		return false, err

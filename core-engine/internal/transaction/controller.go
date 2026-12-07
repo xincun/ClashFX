@@ -666,6 +666,9 @@ func (c *Controller) prepareRuntimeTopology(root map[string]any, settings profil
 		if !settings.CustomConfigAsIs && root["find-process-mode"] == nil {
 			root["find-process-mode"] = "always"
 		}
+		if !settings.CustomConfigAsIs && root["sniffer"] == nil {
+			root["sniffer"] = defaultTunSnifferConfig()
+		}
 		tunCaptiveRules := captiveDirectRules
 		switch runtime.GOOS {
 		case "darwin":
@@ -698,6 +701,31 @@ func (c *Controller) prepareRuntimeTopology(root map[string]any, settings profil
 	delete(root, profile.RecoverySelectionsKey)
 
 	return state, nil
+}
+
+func defaultTunSnifferConfig() map[string]any {
+	return map[string]any{
+		"enable":               true,
+		"force-dns-mapping":    true,
+		"parse-pure-ip":        true,
+		"override-destination": false,
+		"sniff": map[string]any{
+			"HTTP": map[string]any{
+				"ports":                []any{80, "8080-8880"},
+				"override-destination": false,
+			},
+			"TLS": map[string]any{
+				"ports": []any{443, 8443},
+			},
+			"QUIC": map[string]any{
+				"ports": []any{443, 8443},
+			},
+		},
+		"skip-domain": []string{
+			"Mijia Cloud",
+			"+.push.apple.com",
+		},
+	}
 }
 
 func (c *Controller) portProbeForSettings(settings profile.AppSettings) func(port int, checkUDP bool) (bool, bool) {

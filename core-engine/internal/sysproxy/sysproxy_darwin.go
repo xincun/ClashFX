@@ -14,13 +14,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const darwinSysProxyCmdTimeout = 4 * time.Second
 
 type darwinBackend struct {
-	cmdDir string
+	cmdDir     string
+	svcCacheMu sync.Mutex
+	devToSvc   map[string]string
 }
 
 type darwinNetworkService struct {
@@ -91,12 +94,100 @@ func (b *darwinBackend) defaultRouteDevice() string {
 	return ""
 }
 
+func (b *darwinBackend) cacheServices(services []darwinNetworkService) {
+	b.svcCacheMu.Lock()
+	defer b.svcCacheMu.Unlock()
+	if b.devToSvc == nil {
+		b.devToSvc = make(map[string]string, len(services))
+	}
+	for _, svc := range services {
+		dev := strings.ToLower(strings.TrimSpace(svc.Device))
+		if dev != "" && svc.Name != "" {
+			b.devToSvc[dev] = svc.Name
+		}
+	}
+}
+
+func (b *darwinBackend) cachedServiceForDevice(device string) string {
+	dev := strings.ToLower(strings.TrimSpace(device))
+	if dev == "" {
+		return ""
+	}
+	b.svcCacheMu.Lock()
+	defer b.svcCacheMu.Unlock()
+	return b.devToSvc[dev]
+}
+
 func (b *darwinBackend) activeServices() ([]darwinNetworkService, error) {
 	out, err := b.runCmd("networksetup", "/usr/sbin/networksetup", "-listnetworkserviceorder")
 	if err != nil {
 		return nil, err
 	}
-	return parseActiveNetworkServices(out, b.defaultRouteDevice()), nil
+	services := parseActiveNetworkServices(out, b.defaultRouteDevice())
+	b.cacheServices(services)
+	return services, nil
+}
+
+// DisableInterfaceProxy quickly turns off HTTP/HTTPS/SOCKS proxy flags on the
+// specific macOS network service backing device (e.g. en0 -> Wi-Fi) so Captive
+// Network Assistant can load its portal page without hitting lo0 vs en0 path errors.
+func (b *darwinBackend) DisableInterfaceProxy(device string) error {
+	dev := strings.ToLower(strings.TrimSpace(device))
+	var targets []string
+
+	if svcName := b.cachedServiceForDevice(dev); svcName != "" {
+		targets = []string{svcName}
+	} else {
+		out, err := b.runCmd("networksetup", "/usr/sbin/networksetup", "-listnetworkserviceorder")
+		if err != nil {
+			return err
+		}
+		services := parseActiveNetworkServices(out, dev)
+		b.cacheServices(services)
+		if dev != "" {
+			for _, svc := range services {
+				if strings.EqualFold(strings.TrimSpace(svc.Device), dev) {
+					targets = []string{svc.Name}
+					break
+				}
+			}
+		}
+		if len(targets) == 0 {
+			for _, svc := range services {
+				targets = append(targets, svc.Name)
+			}
+		}
+	}
+
+	if len(targets) == 0 {
+		return nil
+	}
+
+	var firstErr error
+	succeeded := 0
+	for _, svcName := range targets {
+		var svcErr error
+		recordErr := func(e error) {
+			if e != nil && svcErr == nil {
+				svcErr = e
+			}
+		}
+		_, err := b.runCmd("networksetup", "/usr/sbin/networksetup", "-setwebproxystate", svcName, "off")
+		recordErr(err)
+		_, err = b.runCmd("networksetup", "/usr/sbin/networksetup", "-setsecurewebproxystate", svcName, "off")
+		recordErr(err)
+		_, err = b.runCmd("networksetup", "/usr/sbin/networksetup", "-setsocksfirewallproxystate", svcName, "off")
+		recordErr(err)
+		if svcErr == nil {
+			succeeded++
+		} else if firstErr == nil {
+			firstErr = svcErr
+		}
+	}
+	if succeeded > 0 {
+		return nil
+	}
+	return firstErr
 }
 
 func parseActiveNetworkServices(orderOutput, defaultDev string) []darwinNetworkService {

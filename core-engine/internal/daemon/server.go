@@ -671,6 +671,13 @@ func (s *Server) dispatch(cc *clientConn, req RPCRequest) RPCResponse {
 	case "power_resume":
 		s.engine.HandlePowerResume()
 		return okResp(s.engine.Snapshot())
+	case "set_captive_portal_state":
+		var p features.CaptivePortalStatus
+		if err := decodeRPCParams(req.Params, &p, false); err != nil {
+			return errResp(err)
+		}
+		s.engine.SetCaptivePortalState(p)
+		return okResp(s.engine.Snapshot())
 	case "check_updates":
 		res, err := s.engine.CheckUpdates(ctx)
 		if err != nil {

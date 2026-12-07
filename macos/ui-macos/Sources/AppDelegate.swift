@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var daemonClient: DaemonClient?
     private var consoleWindow: ConsoleWindowController?
     private var trayController: TrayController?
+    private var captiveMonitor: CaptivePortalMonitor?
     private var wakeObserver: NSObjectProtocol?
     private var powerOffObserver: NSObjectProtocol?
     private var instanceLockFd: Int32 = -1
@@ -70,6 +71,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.trayController = tray
 
         client.start()
+
+        if smokeTestMs == 0 {
+            let monitor = CaptivePortalMonitor { [weak client] state in
+                guard let client else { return }
+                let params: [String: Any] = [
+                    "active": state.active,
+                    "interface": state.iface,
+                    "stage": state.stage,
+                    "waiting_on_ui": state.waitingOnUI,
+                ]
+                _ = client.callSync(method: "set_captive_portal_state", params: params, timeoutSeconds: 5)
+            }
+            monitor.start()
+            self.captiveMonitor = monitor
+        }
 
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -212,6 +228,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        captiveMonitor?.stop()
+        captiveMonitor = nil
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
