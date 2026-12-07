@@ -1149,12 +1149,32 @@ func (r *Runner) superviseCoreExit(gen uint64, exitedCmd *exec.Cmd, exitSig *cor
 	exitCode := extractExitCode(waitErr)
 	uptime := time.Since(r.startedAt)
 
+	pipesDone := r.pipesDone
 	if r.guard != nil {
 		r.guard.closeHandles()
 	}
 	r.cmd = nil
 	r.guard = nil
 	r.exitSig = nil
+	r.pipesDone = nil
+
+	// Immediately tighten OS-level AI Guard (remove stale tunLUID on Windows / arm pf on macOS)
+	// before draining stdout/stderr pipes so zero packets leak across crash handling.
+	var aiGuardSt AIGuardStatus
+	aiGuardTightened := false
+	if r.aiGuardCfg.Enabled {
+		aiGuardSt = r.syncAIGuardLocked(false)
+		aiGuardTightened = true
+	}
+
+	// Wait briefly for stdout/stderr pipe readers to flush the child's final crash output
+	// before snapshotting recentLogs into lastCrashReason and mihomo-core.log.
+	if pipesDone != nil {
+		select {
+		case <-pipesDone:
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 
 	if uptime >= r.stableResetAfter {
 		r.consecutiveCrashes = 1
@@ -1187,12 +1207,9 @@ func (r *Runner) superviseCoreExit(gen uint64, exitedCmd *exec.Cmd, exitSig *cor
 	}
 	r.logServiceEventLocked("ERROR", "mihomo_core exited unexpectedly (crash#%d, health=%s, pid=%d, exit=%d, uptime=%s)",
 		r.consecutiveCrashes, r.health, pid, exitCode, uptime.Round(time.Millisecond))
-
-	// Immediately tighten OS-level AI Guard (remove stale tunLUID on Windows / arm pf on macOS).
-	if r.aiGuardCfg.Enabled {
-		st := r.syncAIGuardLocked(false)
+	if aiGuardTightened {
 		r.logServiceEventLocked("WARN", "AI Guard tightened after crash (mode=%s, armed=%v, protected=%d, err=%q)",
-			st.Mode, st.Armed, st.ProtectedCount, st.LastError)
+			aiGuardSt.Mode, aiGuardSt.Armed, aiGuardSt.ProtectedCount, aiGuardSt.LastError)
 	}
 
 	r.runSuperviseRetryLoopLocked(gen, stopCh)

@@ -54,7 +54,7 @@ func main() {
 		if _, err := os.Stat(marker); os.IsNotExist(err) {
 			_ = os.WriteFile(marker, []byte("crashed-once"), 0600)
 			fmt.Printf("time=\"now\" level=info msg=\"RESTful API listening at: %s\"\n", ctrlAddr)
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(250 * time.Millisecond)
 			fmt.Fprintln(os.Stderr, "fatal simulated wintun surprise removal")
 			os.Exit(42)
 		}
@@ -245,7 +245,9 @@ func TestRunnerAutoRestartCrashLogsAndAIGuardTightening(t *testing.T) {
 		t.Fatalf("expected automatic crash recovery with new PID (first=%d), got %+v", firstPID, runner.Status())
 	}
 	if recovered.LastExitCode != 42 || !strings.Contains(recovered.LastCrashReason, "wintun surprise removal") {
-		t.Fatalf("expected crash diagnostics captured, got exit=%d reason=%q", recovered.LastExitCode, recovered.LastCrashReason)
+		coreLog, _ := os.ReadFile(filepath.Join(logDir, "mihomo-core.log"))
+		t.Fatalf("expected crash diagnostics captured, got exit=%d reason=%q (firstPID=%d recovered=%+v)\nmihomo-core.log:\n%s",
+			recovered.LastExitCode, recovered.LastCrashReason, firstPID, recovered, string(coreLog))
 	}
 	if recovered.AIGuard == nil || recovered.AIGuard.Mode != AIGuardModeArmedNormal {
 		t.Fatalf("expected AI Guard back in armed_normal after recovery, got %+v", recovered.AIGuard)

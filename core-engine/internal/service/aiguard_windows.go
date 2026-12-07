@@ -39,21 +39,21 @@ var (
 
 // WFP Win64 ABI structures & constants verified against Windows SDK / WireGuard tunnel/firewall.
 const (
-	wfpRPCAuthnWinNT          uint32 = 10
-	wfpSessionFlagDynamic     uint32 = 0x00000001
-	wfpActionFlagTerminating  uint32 = 0x00001000
-	wfpActionBlock            uint32 = 0x00000001 | wfpActionFlagTerminating
-	wfpActionPermit           uint32 = 0x00000002 | wfpActionFlagTerminating
-	wfpMatchEqual             uint32 = 0
-	wfpMatchFlagsAllSet       uint32 = 6
-	wfpCondFlagIsLoopback     uint32 = 0x00000001
-	wfpDataTypeUint8          uint   = 1
-	wfpDataTypeUint32         uint   = 3
-	wfpDataTypeUint64         uint   = 4
-	wfpDataTypeByteBlob       uint   = 12
-	wfpDataTypeV4AddrMask     uint   = 0x100
-	wfpDataTypeV6AddrMask     uint   = 0x101
-	wfpErrFilterNotFound      uint32 = 0x80320003
+	wfpRPCAuthnWinNT         uint32 = 10
+	wfpSessionFlagDynamic    uint32 = 0x00000001
+	wfpActionFlagTerminating uint32 = 0x00001000
+	wfpActionBlock           uint32 = 0x00000001 | wfpActionFlagTerminating
+	wfpActionPermit          uint32 = 0x00000002 | wfpActionFlagTerminating
+	wfpMatchEqual            uint32 = 0
+	wfpMatchFlagsAllSet      uint32 = 6
+	wfpCondFlagIsLoopback    uint32 = 0x00000001
+	wfpDataTypeUint8         uint   = 1
+	wfpDataTypeUint32        uint   = 3
+	wfpDataTypeUint64        uint   = 4
+	wfpDataTypeByteBlob      uint   = 12
+	wfpDataTypeV4AddrMask    uint   = 0x100
+	wfpDataTypeV6AddrMask    uint   = 0x101
+	wfpErrFilterNotFound     uint32 = 0x80320003
 )
 
 var (
@@ -206,12 +206,10 @@ func lookupWindowsTunLUID(alias string) (uint64, bool) {
 		return 0, false
 	}
 	var luid uint64
-	r1, _, _ := syscall.SyscallN(
-		procConvertInterfaceAliasToLuid.Addr(),
+	r1, _, _ := procConvertInterfaceAliasToLuid.Call(
 		uintptr(unsafe.Pointer(aliasPtr)),
 		uintptr(unsafe.Pointer(&luid)),
 	)
-	runtime.KeepAlive(aliasPtr)
 	if r1 != 0 || luid == 0 {
 		return 0, false
 	}
@@ -282,16 +280,29 @@ func (g *windowsAIGuard) closeSessionLocked() {
 }
 
 func openDynamicWFPSession() (uintptr, windows.GUID, windows.GUID, error) {
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinPtrs := func(ptrs []*uint16) {
+		for _, p := range ptrs {
+			if p != nil {
+				pinner.Pin(p)
+			}
+		}
+	}
+
 	disp, pins, err := makeWFPDisplayData("ClashFX AI Lock Guard", "Fail-closed dynamic WFP session for protected AI clients")
 	if err != nil {
 		return 0, windows.GUID{}, windows.GUID{}, err
 	}
+	pinPtrs(pins)
 	sess := wfpSession0{
 		displayData:          disp,
 		flags:                wfpSessionFlagDynamic,
 		txnWaitTimeoutInMSec: windows.INFINITE,
 	}
 	var handle uintptr
+	pinner.Pin(&sess)
+	pinner.Pin(&handle)
 	if err := wfpCall(
 		procFwpmEngineOpen0, "FwpmEngineOpen0",
 		0, uintptr(wfpRPCAuthnWinNT), 0,
@@ -300,8 +311,6 @@ func openDynamicWFPSession() (uintptr, windows.GUID, windows.GUID, error) {
 	); err != nil {
 		return 0, windows.GUID{}, windows.GUID{}, err
 	}
-	runtime.KeepAlive(pins)
-	runtime.KeepAlive(&sess)
 
 	provGUID, err := windows.GenerateGUID()
 	if err != nil {
@@ -328,31 +337,32 @@ func openDynamicWFPSession() (uintptr, windows.GUID, windows.GUID, error) {
 	if err != nil {
 		return abortAndClose(err)
 	}
+	pinPtrs(pPins)
 	prov := wfpProvider0{
 		providerKey: provGUID,
 		displayData: pDisp,
 	}
+	pinner.Pin(&prov)
 	if err := wfpCall(procFwpmProviderAdd0, "FwpmProviderAdd0", handle, uintptr(unsafe.Pointer(&prov)), 0); err != nil {
 		return abortAndClose(err)
 	}
-	runtime.KeepAlive(pPins)
-	runtime.KeepAlive(&prov)
 
 	sDisp, sPins, err := makeWFPDisplayData("ClashFX AI Lock Filters", "Targeted fail-closed outbound guard for AI clients")
 	if err != nil {
 		return abortAndClose(err)
 	}
+	pinPtrs(sPins)
+	pinner.Pin(&provGUID)
 	sub := wfpSublayer0{
 		subLayerKey: subGUID,
 		displayData: sDisp,
 		providerKey: &provGUID,
 		weight:      ^uint16(0),
 	}
+	pinner.Pin(&sub)
 	if err := wfpCall(procFwpmSubLayerAdd0, "FwpmSubLayerAdd0", handle, uintptr(unsafe.Pointer(&sub)), 0); err != nil {
 		return abortAndClose(err)
 	}
-	runtime.KeepAlive(sPins)
-	runtime.KeepAlive(&sub)
 
 	if err := wfpCall(procFwpmTransactionCommit0, "FwpmTransactionCommit0", handle); err != nil {
 		return abortAndClose(err)
@@ -515,10 +525,21 @@ func replaceFiltersOnSession(
 	}
 
 	var nextIDs []uint64
+	var txnPinner runtime.Pinner
+	defer txnPinner.Unpin()
+	txnPinner.Pin(&providerGUID)
+
 	addFilter := func(name string, layer windows.GUID, weight uint8, actionType uint32, conds []wfpFilterCondition0) error {
 		disp, pins, err := makeWFPDisplayData(name, "")
 		if err != nil {
 			return err
+		}
+		var fp runtime.Pinner
+		defer fp.Unpin()
+		for _, p := range pins {
+			if p != nil {
+				fp.Pin(p)
+			}
 		}
 		f := wfpFilter0{
 			displayData: disp,
@@ -529,10 +550,13 @@ func replaceFiltersOnSession(
 			action:      wfpAction0{actionType: actionType},
 		}
 		if len(conds) > 0 {
+			fp.Pin(&conds[0])
 			f.numFilterConditions = uint32(len(conds))
 			f.filterCondition = &conds[0]
 		}
 		var fid uint64
+		fp.Pin(&f)
+		fp.Pin(&fid)
 		err = wfpCall(
 			procFwpmFilterAdd0, "FwpmFilterAdd0",
 			session,
@@ -540,9 +564,6 @@ func replaceFiltersOnSession(
 			0,
 			uintptr(unsafe.Pointer(&fid)),
 		)
-		runtime.KeepAlive(pins)
-		runtime.KeepAlive(conds)
-		runtime.KeepAlive(&f)
 		if err != nil {
 			return err
 		}
@@ -570,6 +591,7 @@ func replaceFiltersOnSession(
 	v4Allow, v6Allow := parseAllowPrefixes(allowLAN, allowCIDRs)
 	for _, pfx := range v4Allow {
 		am := prefixToV4AddrMask(pfx)
+		txnPinner.Pin(&am)
 		cond := []wfpFilterCondition0{{
 			fieldKey:  wfpCondIPRemoteAddress,
 			matchType: wfpMatchEqual,
@@ -579,13 +601,13 @@ func replaceFiltersOnSession(
 			},
 		}}
 		err := addFilter("ClashFX AI Guard Permit LAN/Exclude V4 "+pfx.String(), wfpLayerALEAuthConnectV4, 14, wfpActionPermit, cond)
-		runtime.KeepAlive(&am)
 		if err != nil {
 			return abort(err)
 		}
 	}
 	for _, pfx := range v6Allow {
 		am := prefixToV6AddrMask(pfx)
+		txnPinner.Pin(&am)
 		cond := []wfpFilterCondition0{{
 			fieldKey:  wfpCondIPRemoteAddress,
 			matchType: wfpMatchEqual,
@@ -595,7 +617,6 @@ func replaceFiltersOnSession(
 			},
 		}}
 		err := addFilter("ClashFX AI Guard Permit LAN/Exclude V6 "+pfx.String(), wfpLayerALEAuthConnectV6, 14, wfpActionPermit, cond)
-		runtime.KeepAlive(&am)
 		if err != nil {
 			return abort(err)
 		}
@@ -604,6 +625,7 @@ func replaceFiltersOnSession(
 	// 3. Weight 12: Permit outbound connections routed through the live ClashFX Wintun adapter ONLY.
 	if tunUp && tunLUID != 0 {
 		luidVal := tunLUID
+		txnPinner.Pin(&luidVal)
 		tunCond := []wfpFilterCondition0{{
 			fieldKey:  wfpCondIPLocalInterface,
 			matchType: wfpMatchEqual,
@@ -614,7 +636,6 @@ func replaceFiltersOnSession(
 		}}
 		err4 := addFilter("ClashFX AI Guard Permit TUN V4", wfpLayerALEAuthConnectV4, 12, wfpActionPermit, tunCond)
 		err6 := addFilter("ClashFX AI Guard Permit TUN V6", wfpLayerALEAuthConnectV6, 12, wfpActionPermit, tunCond)
-		runtime.KeepAlive(&luidVal)
 		if err4 != nil {
 			return abort(err4)
 		}
@@ -635,12 +656,13 @@ func replaceFiltersOnSession(
 			continue
 		}
 		var appID *wfpByteBlob
+		txnPinner.Pin(pathPtr)
+		txnPinner.Pin(&appID)
 		err = wfpCall(
 			procFwpmGetAppIdFromFileName0, "FwpmGetAppIdFromFileName0",
 			uintptr(unsafe.Pointer(pathPtr)),
 			uintptr(unsafe.Pointer(&appID)),
 		)
-		runtime.KeepAlive(pathPtr)
 		if err != nil || appID == nil {
 			continue
 		}
@@ -654,7 +676,6 @@ func replaceFiltersOnSession(
 		}}
 		err4 := addFilter("ClashFX AI Guard Block Direct V4", wfpLayerALEAuthConnectV4, 1, wfpActionBlock, cond)
 		err6 := addFilter("ClashFX AI Guard Block Direct V6", wfpLayerALEAuthConnectV6, 1, wfpActionBlock, cond)
-		runtime.KeepAlive(appID)
 		_ = wfpCall(procFwpmFreeMemory0, "FwpmFreeMemory0", uintptr(unsafe.Pointer(&appID)))
 		if err4 != nil {
 			return abort(err4)

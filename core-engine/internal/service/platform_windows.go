@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -41,14 +42,8 @@ func configureChildProcess(cmd *exec.Cmd) {
 	}
 }
 
-type jobBasicProcessIDList struct {
-	NumberOfAssignedProcesses uint32
-	NumberOfProcessIdsInList  uint32
-	ProcessIdList             [16]uintptr
-}
-
-// childGuard binds mihomo_core.exe (and any self-upgraded/restarted child it spawns)
-// into a Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, eliminating any
+// childGuard binds mihomo_core.exe (and any child processes it spawns) into a
+// Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, eliminating any
 // need for custom CLI flags like -watch-stdin.
 type childGuard struct {
 	job windows.Handle
@@ -63,8 +58,14 @@ func attachChildGuard(cmd *exec.Cmd) *childGuard {
 		return &childGuard{}
 	}
 
+	// Pin info on the Go heap before converting &info to uintptr: windows.SetInformationJobObject
+	// does not carry //go:uintptrescapes, so a stack-allocated struct can move if the goroutine
+	// stack grows on entry to the wrapper.
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
 	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	pinner.Pin(&info)
 	if _, err := windows.SetInformationJobObject(
 		job,
 		windows.JobObjectExtendedLimitInformation,
@@ -95,25 +96,6 @@ func attachChildGuard(cmd *exec.Cmd) *childGuard {
 }
 
 func (g *childGuard) activePID(cmd *exec.Cmd, exitSig *coreExitSignal) (bool, int) {
-	if g != nil && g.job != 0 {
-		var list jobBasicProcessIDList
-		var retLen uint32
-		err := windows.QueryInformationJobObject(
-			g.job,
-			windows.JobObjectBasicProcessIdList,
-			uintptr(unsafe.Pointer(&list)),
-			uint32(unsafe.Sizeof(list)),
-			&retLen,
-		)
-		if err == nil || errors.Is(err, windows.ERROR_MORE_DATA) {
-			if list.NumberOfAssignedProcesses > 0 && list.NumberOfProcessIdsInList > 0 {
-				return true, int(list.ProcessIdList[0])
-			}
-			if list.NumberOfAssignedProcesses == 0 {
-				return false, 0
-			}
-		}
-	}
 	if cmd == nil || cmd.Process == nil || exitSig == nil {
 		return false, 0
 	}
