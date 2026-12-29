@@ -99,6 +99,7 @@ private final class LoopbackHTTPServer {
     func stop() {
         lock.lock()
         running = false
+        port = 0
         let fd = listenFd
         listenFd = -1
         lock.unlock()
@@ -122,13 +123,19 @@ private final class LoopbackHTTPServer {
                 let err = errno
                 if err == EINTR { continue }
                 lock.lock()
-                let wasRunning = running
-                running = false
+                let isCurrentSocket = (self.listenFd == listenFd)
+                let stoppedPort = port
+                let wasRunning = isCurrentSocket && running
+                if isCurrentSocket {
+                    running = false
+                    self.listenFd = -1
+                    port = 0
+                }
                 lock.unlock()
                 if wasRunning {
-                    AppLogger.shared.error("http-server", "acceptLoop exited unexpectedly on port \(port): errno=\(err) (\(String(cString: strerror(err))))")
+                    AppLogger.shared.error("http-server", "acceptLoop exited unexpectedly on port \(stoppedPort): errno=\(err) (\(String(cString: strerror(err))))")
                 } else {
-                    AppLogger.shared.info("http-server", "acceptLoop stopped cleanly (port=\(port))")
+                    AppLogger.shared.info("http-server", "acceptLoop stopped cleanly (fd=\(listenFd))")
                 }
                 return
             }
@@ -269,22 +276,31 @@ private final class LoopbackHTTPServer {
 }
 
 final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, URLSessionDataDelegate {
+    private static let hiddenWebViewTeardownDelaySec: TimeInterval = 60.0
+    private static let inactiveBackgroundPauseDelaySec: TimeInterval = 15.0
+
     private let client: DaemonClient
     private let smokeMode: Bool
     private let httpServer: LoopbackHTTPServer
     private let window: NSWindow
-    private let webView: WKWebView
+    private var webView: WKWebView?
+    private var userContentController: WKUserContentController?
 
     private var theme: String
     private var uiReady = false
     private var connected = false
     private var snapshot: [String: Any] = [:]
+    private var snapshotDirty = false
     private var currentPage = 0
     private var pendingSubTab = -1
     private var pendingDiagNode = ""
     private var allowClose = false
     private var i18nObserverID: UUID?
     private var smokeCompletion: (([String: Any]) -> Void)?
+    private var appObservers: [NSObjectProtocol] = []
+    private var idleTeardownWork: DispatchWorkItem?
+    private var backgroundPauseWork: DispatchWorkItem?
+    private var backgroundIdlePaused = false
 
     private var telemetryConnections = false
     private var telemetryTimer: Timer?
@@ -297,16 +313,21 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
     private var lastUpRate: Int64 = 0
     private var lastDownRate: Int64 = 0
 
-    var isUiReady: Bool { uiReady }
+    var isUiReady: Bool { uiReady && webView != nil }
     var isVisible: Bool { window.isVisible }
     var onHotkeyRecordingChanged: ((Bool) -> Void)?
 
-    init(client: DaemonClient, smokeMode: Bool = false) {
+    private var isWindowEffectivelyVisible: Bool {
+        guard window.isVisible, !window.isMiniaturized else { return false }
+        if smokeMode { return true }
+        return window.occlusionState.contains(.visible)
+    }
+
+    init(client: DaemonClient, smokeMode: Bool = false, deferWebView: Bool = false) {
         self.client = client
         self.smokeMode = smokeMode
         let webRoot = URL(fileURLWithPath: client.config.resourceDir).appendingPathComponent("web")
         self.httpServer = LoopbackHTTPServer(webRootURL: webRoot)
-        let serverPort = self.httpServer.start()
 
         let savedTheme = UserDefaults.standard.string(forKey: "ui.theme") ?? "dark"
         self.theme = (savedTheme == "light") ? "light" : "dark"
@@ -326,44 +347,204 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         window.isReleasedWhenClosed = false
         window.center()
 
-        let config = WKWebViewConfiguration()
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        let controller = WKUserContentController()
-        config.userContentController = controller
-        self.webView = WKWebView(frame: rect, configuration: config)
-        self.webView.setValue(false, forKey: "drawsBackground")
-
         super.init()
 
         window.delegate = self
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        controller.add(WeakScriptHandler(target: self), name: "clashfx")
-        installSubframeScripts(controller: controller, serverPort: serverPort)
-
-        window.contentView = webView
         applyNativeThemeAppearance()
+        installAppActivityObservers()
 
         i18nObserverID = I18n.shared.addObserver { [weak self] lang in
-            guard let self, self.uiReady else { return }
+            guard let self, self.isUiReady else { return }
             self.postJsonMessage(["type": "language", "language": lang])
         }
 
-        if serverPort > 0, let url = URL(string: "http://127.0.0.1:\(serverPort)/index.html") {
-            AppLogger.shared.info("webview", "initial load \(AppLogger.sanitizeURL(url))")
-            webView.load(URLRequest(url: url))
+        if !deferWebView || smokeMode {
+            ensureWebViewLoaded(reason: smokeMode ? "smoke_init" : "initial_launch")
         } else {
-            AppLogger.shared.error("webview", "cannot load UI: LoopbackHTTPServer failed to start (port=\(serverPort), webRoot=\(webRoot.path))")
+            AppLogger.shared.info("webview", "deferred initial WebView creation (background start)")
         }
     }
 
     deinit {
+        cancelIdleTeardownTimer()
+        cancelBackgroundPauseTimer()
+        for obs in appObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        appObservers.removeAll()
         telemetryTimer?.invalidate()
         stopTrafficStream()
-        httpServer.stop()
+        teardownWebView(reason: "deinit")
         if let id = i18nObserverID {
             _ = id
         }
+    }
+
+    private func installAppActivityObservers() {
+        let nc = NotificationCenter.default
+        let names: [(Notification.Name, String)] = [
+            (NSApplication.didBecomeActiveNotification, "app_become_active"),
+            (NSApplication.didResignActiveNotification, "app_resign_active"),
+            (NSApplication.didHideNotification, "app_did_hide"),
+            (NSApplication.didUnhideNotification, "app_did_unhide"),
+        ]
+        for (name, reason) in names {
+            let token = nc.addObserver(forName: name, object: NSApp, queue: .main) { [weak self] _ in
+                self?.handleActivityStateChanged(reason: reason)
+            }
+            appObservers.append(token)
+        }
+    }
+
+    private func ensureWebViewLoaded(reason: String) {
+        if webView != nil {
+            return
+        }
+        let serverPort = httpServer.start()
+        let config = WKWebViewConfiguration()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let controller = WKUserContentController()
+        config.userContentController = controller
+
+        let frame = window.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1220, height: 780)
+        let wv = WKWebView(frame: frame, configuration: config)
+        wv.setValue(false, forKey: "drawsBackground")
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        controller.add(WeakScriptHandler(target: self), name: "clashfx")
+        installSubframeScripts(controller: controller, serverPort: serverPort)
+
+        self.userContentController = controller
+        self.webView = wv
+        self.uiReady = false
+        self.snapshotDirty = false
+        window.contentView = wv
+
+        if serverPort > 0, let url = URL(string: "http://127.0.0.1:\(serverPort)/index.html") {
+            AppLogger.shared.info("webview", "load UI (reason=\(reason)) \(AppLogger.sanitizeURL(url))")
+            wv.load(URLRequest(url: url))
+        } else {
+            AppLogger.shared.error("webview", "cannot load UI (reason=\(reason)): LoopbackHTTPServer failed to start (port=\(serverPort))")
+        }
+    }
+
+    private func teardownWebView(reason: String) {
+        cancelIdleTeardownTimer()
+        cancelBackgroundPauseTimer()
+        backgroundIdlePaused = false
+        telemetryConnections = false
+        telemetryTimer?.invalidate()
+        telemetryTimer = nil
+        stopTrafficStream()
+        lastUpRate = 0
+        lastDownRate = 0
+        onHotkeyRecordingChanged?(false)
+
+        if let wv = webView {
+            AppLogger.shared.info("webview", "teardown WebView (reason=\(reason), page=\(currentPage))")
+            wv.stopLoading()
+            wv.navigationDelegate = nil
+            wv.uiDelegate = nil
+            wv.removeFromSuperview()
+        }
+        if let ucc = userContentController {
+            ucc.removeScriptMessageHandler(forName: "clashfx")
+            ucc.removeAllUserScripts()
+        }
+        webView = nil
+        userContentController = nil
+        uiReady = false
+        if window.contentView is WKWebView {
+            window.contentView = nil
+        }
+        if httpServer.isRunning {
+            httpServer.stop()
+        }
+    }
+
+    private func cancelIdleTeardownTimer() {
+        idleTeardownWork?.cancel()
+        idleTeardownWork = nil
+    }
+
+    private func scheduleIdleTeardownIfNeeded(reason: String) {
+        guard !smokeMode, webView != nil, !isWindowEffectivelyVisible else { return }
+        if idleTeardownWork != nil { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.idleTeardownWork = nil
+            guard !self.smokeMode,
+                  self.webView != nil,
+                  !self.isWindowEffectivelyVisible,
+                  self.window.attachedSheet == nil else {
+                return
+            }
+            self.teardownWebView(reason: "idle_\(reason)")
+        }
+        idleTeardownWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hiddenWebViewTeardownDelaySec, execute: work)
+    }
+
+    private func cancelBackgroundPauseTimer() {
+        backgroundPauseWork?.cancel()
+        backgroundPauseWork = nil
+    }
+
+    private func scheduleBackgroundPauseIfNeeded() {
+        guard !smokeMode, webView != nil, isWindowEffectivelyVisible, !NSApp.isActive else { return }
+        if backgroundIdlePaused || backgroundPauseWork != nil { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.backgroundPauseWork = nil
+            guard !self.smokeMode, !NSApp.isActive else { return }
+            self.backgroundIdlePaused = true
+            self.syncTelemetryState()
+            if self.isUiReady {
+                self.postJsonMessage(["type": "window_activity", "active": false, "visible": self.isWindowEffectivelyVisible])
+            }
+        }
+        backgroundPauseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.inactiveBackgroundPauseDelaySec, execute: work)
+    }
+
+    private func handleActivityStateChanged(reason: String) {
+        if isWindowEffectivelyVisible {
+            cancelIdleTeardownTimer()
+            if webView == nil {
+                ensureWebViewLoaded(reason: reason)
+            }
+            if NSApp.isActive || smokeMode {
+                cancelBackgroundPauseTimer()
+                let wasPaused = backgroundIdlePaused
+                backgroundIdlePaused = false
+                if isUiReady {
+                    flushDirtySnapshotIfNeeded()
+                    if wasPaused || reason == "app_become_active" || reason == "occlusion_visible" || reason == "deminiaturize" {
+                        postJsonMessage(["type": "window_activity", "active": true, "visible": true])
+                    }
+                }
+            } else {
+                scheduleBackgroundPauseIfNeeded()
+            }
+        } else {
+            cancelBackgroundPauseTimer()
+            backgroundIdlePaused = true
+            if isUiReady {
+                postJsonMessage(["type": "window_activity", "active": false, "visible": false])
+            }
+            scheduleIdleTeardownIfNeeded(reason: reason)
+        }
+        syncTelemetryState()
+    }
+
+    private func flushDirtySnapshotIfNeeded() {
+        guard snapshotDirty, isUiReady else { return }
+        snapshotDirty = false
+        postJsonMessage([
+            "type": "state",
+            "connected": connected,
+            "snapshot": snapshot,
+        ])
     }
 
     func setAllowClose(_ allow: Bool) {
@@ -376,7 +557,7 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         pendingSubTab = subTab
         pendingDiagNode = diagNode
 
-        guard uiReady else { return }
+        guard isUiReady else { return }
         var msg: [String: Any] = [
             "type": "navigate",
             "page": currentPage,
@@ -391,6 +572,12 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
     func presentWindow(activateApp: Bool = true) {
         let wasVisible = window.isVisible
         let wasMini = window.isMiniaturized
+        let wasLoaded = (webView != nil)
+        cancelIdleTeardownTimer()
+        cancelBackgroundPauseTimer()
+        backgroundIdlePaused = false
+        ensureWebViewLoaded(reason: "present_window")
+
         if activateApp {
             NSApp.setActivationPolicy(.regular)
         }
@@ -408,18 +595,22 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         let coreRunning = (snapshot["core_running"] as? Bool) ?? false
         AppLogger.shared.info(
             "console",
-            "presentWindow wasVisible=\(wasVisible) wasMini=\(wasMini) frame=\(Int(window.frame.width))x\(Int(window.frame.height)) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView.url)) isLoading=\(webView.isLoading) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
+            "presentWindow wasVisible=\(wasVisible) wasMini=\(wasMini) wasLoaded=\(wasLoaded) frame=\(Int(window.frame.width))x\(Int(window.frame.height)) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView?.url)) isLoading=\(webView?.isLoading ?? false) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
         )
+        flushDirtySnapshotIfNeeded()
         pushWindowState()
+        if isUiReady {
+            postJsonMessage(["type": "window_activity", "active": true, "visible": true])
+        }
         syncTelemetryState()
-        if !smokeMode {
+        if !smokeMode && wasLoaded && isUiReady {
             probeWebViewHealth(reason: "present_window")
         }
     }
 
     func diagnosticSummary() -> String {
         let frameStr = "\(Int(window.frame.width))x\(Int(window.frame.height))"
-        return "visible=\(window.isVisible) frame=\(frameStr) uiReady=\(uiReady) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView.url)) isLoading=\(webView.isLoading) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
+        return "visible=\(window.isVisible) effVisible=\(isWindowEffectivelyVisible) webViewLoaded=\(webView != nil) frame=\(frameStr) uiReady=\(uiReady) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView?.url)) isLoading=\(webView?.isLoading ?? false) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
     }
 
     func logSystemWake() {
@@ -428,21 +619,22 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         let coreRunning = (snapshot["core_running"] as? Bool) ?? false
         AppLogger.shared.info(
             "console",
-            "systemWake visible=\(window.isVisible) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView.url)) isLoading=\(webView.isLoading) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
+            "systemWake visible=\(window.isVisible) effVisible=\(isWindowEffectivelyVisible) webViewLoaded=\(webView != nil) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView?.url)) isLoading=\(webView?.isLoading ?? false) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
         )
-        if window.isVisible && !smokeMode {
+        if isWindowEffectivelyVisible && isUiReady && !smokeMode {
             probeWebViewHealth(reason: "system_wake")
         }
     }
 
     private func probeWebViewHealth(reason: String) {
+        guard let webView else { return }
         let js = "typeof window.__clashfxHealthProbe === 'function' ? JSON.stringify(window.__clashfxHealthProbe('\(reason)')) : ('readyState=' + document.readyState + ',bodyChildren=' + (document.body ? document.body.children.length : -1))"
         webView.evaluateJavaScript(js) { [weak self] result, error in
             guard let self else { return }
             if let error {
                 AppLogger.shared.error(
                     "webview",
-                    "healthProbe(\(reason)) evaluateJavaScript FAILED: \(error.localizedDescription) webURL=\(AppLogger.sanitizeURL(self.webView.url)) uiReady=\(self.uiReady)"
+                    "healthProbe(\(reason)) evaluateJavaScript FAILED: \(error.localizedDescription) webURL=\(AppLogger.sanitizeURL(self.webView?.url)) uiReady=\(self.uiReady)"
                 )
             } else {
                 AppLogger.shared.info("webview", "healthProbe(\(reason)): \(String(describing: result ?? "<nil>"))")
@@ -454,18 +646,21 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         self.connected = connected
         self.snapshot = snapshot
 
-        if uiReady {
+        if isUiReady && isWindowEffectivelyVisible && !backgroundIdlePaused {
+            snapshotDirty = false
             postJsonMessage([
                 "type": "state",
                 "connected": connected,
                 "snapshot": snapshot,
             ])
+        } else if webView != nil {
+            snapshotDirty = true
         }
         syncTelemetryState()
     }
 
     func collectSmokeDomSummary(completion: @escaping ([String: Any]) -> Void) {
-        guard uiReady else {
+        guard isUiReady else {
             completion(["ok": false, "errors": ["WebView did not reach ui_ready state"]])
             return
         }
@@ -489,11 +684,26 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         AppLogger.shared.info("console", "windowShouldClose -> hiding to tray (page=\(currentPage))")
         sender.orderOut(nil)
         telemetryConnections = false
-        syncTelemetryState()
+        handleActivityStateChanged(reason: "window_close_hide")
         if !NSApp.windows.contains(where: { $0 !== sender && $0.isVisible }) {
             NSApp.setActivationPolicy(.accessory)
         }
         return false
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        let visible = window.occlusionState.contains(.visible)
+        handleActivityStateChanged(reason: visible ? "occlusion_visible" : "occlusion_hidden")
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        onHotkeyRecordingChanged?(false)
+        handleActivityStateChanged(reason: "miniaturize")
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        ensureWebViewLoaded(reason: "deminiaturize")
+        handleActivityStateChanged(reason: "deminiaturize")
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -614,8 +824,11 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         let coreRunning = (snapshot["core_running"] as? Bool) ?? false
         AppLogger.shared.error(
             "webview",
-            "CRITICAL webViewWebContentProcessDidTerminate! visible=\(window.isVisible) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView.url)) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
+            "CRITICAL webViewWebContentProcessDidTerminate! visible=\(window.isVisible) effVisible=\(isWindowEffectivelyVisible) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) page=\(currentPage) webURL=\(AppLogger.sanitizeURL(webView.url)) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
         )
+        if !isWindowEffectivelyVisible && !smokeMode {
+            teardownWebView(reason: "webcontent_terminated_hidden")
+        }
     }
 
     func webView(
@@ -793,7 +1006,8 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
     // MARK: - Bridge Helpers
 
     private func postJsonMessage(_ payload: [String: Any]) {
-        guard JSONSerialization.isValidJSONObject(payload),
+        guard let webView,
+              JSONSerialization.isValidJSONObject(payload),
               let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
               let jsonStr = String(data: data, encoding: .utf8) else {
             return
@@ -814,7 +1028,7 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
     }
 
     private func pushWindowState() {
-        guard uiReady else { return }
+        guard isUiReady else { return }
         postJsonMessage([
             "type": "window_state",
             "maximized": window.isZoomed,
@@ -1067,8 +1281,8 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
             }
 
         case "reload_ui":
-            AppLogger.shared.info("webview", "native reload_ui requested (webURL=\(AppLogger.sanitizeURL(webView.url)), httpRunning=\(httpServer.isRunning):\(httpServer.port))")
-            webView.reload()
+            AppLogger.shared.info("webview", "native reload_ui requested (webURL=\(AppLogger.sanitizeURL(webView?.url)), httpRunning=\(httpServer.isRunning):\(httpServer.port))")
+            webView?.reload()
             replyOk([:])
 
         case "probe_console_health":
@@ -1094,7 +1308,7 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         let dashUrl = (snapshot["dashboard_url"] as? String) ?? ""
         AppLogger.shared.info(
             "console-probe",
-            "start reason=\(reason) visible=\(window.isVisible) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) secretSet=\(!secret.isEmpty) dashUrl=\(AppLogger.sanitize(dashUrl)) webURL=\(AppLogger.sanitizeURL(webView.url)) isLoading=\(webView.isLoading) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
+            "start reason=\(reason) visible=\(window.isVisible) effVisible=\(isWindowEffectivelyVisible) webViewLoaded=\(webView != nil) uiReady=\(uiReady) connected=\(connected) coreRunning=\(coreRunning) apiPort=\(apiPort) secretSet=\(!secret.isEmpty) dashUrl=\(AppLogger.sanitize(dashUrl)) webURL=\(AppLogger.sanitizeURL(webView?.url)) isLoading=\(webView?.isLoading ?? false) httpRunning=\(httpServer.isRunning):\(httpServer.port)"
         )
         guard apiPort > 0 else {
             AppLogger.shared.warn("console-probe", "skipping HTTP probe (reason=\(reason)): apiPort=\(apiPort)")
@@ -1130,7 +1344,7 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         let runtime = (snapshot["runtime"] as? [String: Any]) ?? [:]
         let coreRunning = (snapshot["core_running"] as? Bool) ?? false
         let apiPort = (runtime["api_port"] as? Int) ?? 0
-        let active = window.isVisible && uiReady && connected && coreRunning && apiPort > 0
+        let active = isWindowEffectivelyVisible && !backgroundIdlePaused && isUiReady && connected && coreRunning && apiPort > 0
 
         if !active {
             stopTrafficStream()
@@ -1246,7 +1460,7 @@ final class ConsoleWindowController: NSObject, NSWindowDelegate, WKScriptMessage
         let runtime = (snapshot["runtime"] as? [String: Any]) ?? [:]
         let coreRunning = (snapshot["core_running"] as? Bool) ?? false
         let apiPort = (runtime["api_port"] as? Int) ?? 0
-        if window.isVisible && uiReady && connected && coreRunning && apiPort > 0 {
+        if isWindowEffectivelyVisible && !backgroundIdlePaused && isUiReady && connected && coreRunning && apiPort > 0 {
             trafficReconnectWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 self?.syncTelemetryState()

@@ -479,6 +479,12 @@ function dispatchIncoming(raw) {
       document.documentElement.classList.toggle('is-maximized', store.maximized);
       notify('window_state', msg);
       break;
+    case 'window_activity':
+      notify('window_activity', {
+        active: Boolean(msg.active),
+        visible: Boolean(msg.visible),
+      });
+      break;
     case 'telemetry':
       store.telemetry = {
         ...store.telemetry,

@@ -61,9 +61,11 @@ let dockTunBusy = false;
 let consoleLoadStartedAt = 0;
 let consoleLoadCompletedAt = 0;
 let consoleLoadWatchdog = null;
+let consoleInactiveUnloadTimer = null;
 let consoleLastIframeEvent = '';
 let consoleLastIframeEventAt = 0;
 let consoleLastStandbyReason = '';
+const CONSOLE_INACTIVE_UNLOAD_MS = 30000;
 
 function rectSummary(el) {
   if (!el) return 'null';
@@ -101,6 +103,39 @@ function clearConsoleLoadWatchdog() {
     clearTimeout(consoleLoadWatchdog);
     consoleLoadWatchdog = null;
   }
+}
+
+function clearConsoleInactiveUnloadTimer() {
+  if (consoleInactiveUnloadTimer) {
+    clearTimeout(consoleInactiveUnloadTimer);
+    consoleInactiveUnloadTimer = null;
+  }
+}
+
+function unloadInactiveConsoleFrame(reason = 'inactive_page_timeout') {
+  clearConsoleInactiveUnloadTimer();
+  if (store.page === 0 || store.smokeMode || window.__CLASHFX_SMOKE__) return;
+  if (!consoleFrame || !loadedConsoleKey) return;
+  clearConsoleLoadWatchdog();
+  loadedConsoleKey = '';
+  consoleLoadStartedAt = 0;
+  consoleLoadCompletedAt = 0;
+  consoleLastIframeEvent = '';
+  consoleLastIframeEventAt = 0;
+  consoleFrame.src = 'about:blank';
+  if (consoleHost) {
+    consoleHost.hidden = true;
+  }
+  appLog('INFO', 'console', `unloaded inactive console iframe (${reason})`, { page: store.page });
+}
+
+function scheduleConsoleInactiveUnload() {
+  if (store.smokeMode || window.__CLASHFX_SMOKE__) return;
+  if (!loadedConsoleKey || consoleInactiveUnloadTimer) return;
+  consoleInactiveUnloadTimer = setTimeout(() => {
+    consoleInactiveUnloadTimer = null;
+    unloadInactiveConsoleFrame('inactive_page_timeout');
+  }, CONSOLE_INACTIVE_UNLOAD_MS);
 }
 
 function requestIframeDomProbe(stage) {
@@ -542,8 +577,13 @@ function postSyncToConsoleFrame({ forceTheme = false, forceLang = false } = {}) 
 
 function syncConsoleHost(forceReload = false) {
   const onConsole = store.page === 0;
+  if (onConsole) {
+    clearConsoleInactiveUnloadTimer();
+  } else {
+    scheduleConsoleInactiveUnload();
+  }
   if (consoleHost) {
-    consoleHost.hidden = false;
+    consoleHost.hidden = !onConsole && !loadedConsoleKey;
     consoleHost.classList.toggle('is-inactive', !onConsole);
     consoleHost.inert = !onConsole;
   }
@@ -854,11 +894,13 @@ function wireWindowControls() {
   });
 
   consoleFrame?.addEventListener('load', () => {
+    const rawSrc = consoleFrame?.getAttribute('src') || '';
+    if (!loadedConsoleKey || !rawSrc || rawSrc === 'about:blank') return;
     consoleLoadCompletedAt = Date.now();
     const elapsedMs = consoleLoadStartedAt > 0 ? consoleLoadCompletedAt - consoleLoadStartedAt : -1;
     appLog('INFO', 'console', `console iframe load event fired (${elapsedMs}ms)`, {
       frameRect: rectSummary(consoleFrame),
-      frameSrc: sanitizeLogText(consoleFrame?.getAttribute('src') || ''),
+      frameSrc: sanitizeLogText(rawSrc),
     });
     postSyncToConsoleFrame();
   });
@@ -1056,8 +1098,9 @@ function wireIconsAndBootstrap() {
   wireWindowControls();
   initBridgeListener();
 
-  subscribe((eventType) => {
+  subscribe((eventType, payload) => {
     if (eventType === 'smoke_start') {
+      clearConsoleInactiveUnloadTimer();
       if (startupUpdateTimer) {
         clearTimeout(startupUpdateTimer);
         startupUpdateTimer = null;
@@ -1093,6 +1136,12 @@ function wireIconsAndBootstrap() {
     if (eventType === 'window_state') {
       const winMax = document.getElementById('win-max');
       if (winMax) winMax.innerHTML = store.maximized ? ICONS.restore : ICONS.maximize;
+      return;
+    }
+    if (eventType === 'window_activity') {
+      if (!payload?.active && store.page !== 0) {
+        unloadInactiveConsoleFrame('window_background_inactive');
+      }
       return;
     }
     if (eventType === 'telemetry') {
